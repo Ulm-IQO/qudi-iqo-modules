@@ -2880,6 +2880,57 @@ class BDPredefinedGenerator(PredefinedGeneratorBase):
         return created_blocks, created_ensembles, created_sequences
 
 
+    def generate_bd_pulser_dc(self, name='pulser_dc', period=10e-6, duty_cycle=1.0, always_on_ch='d_ch15',
+                              pulser_ch='d_ch3', gradient_mode=0, gradient_mode_ch='d_ch6'):
+        """
+        Pulser board ON with a fixed duty cycle (for debugging the board / wires with a
+        steady or simply pulsed current): one block of `period`, looped -- the first
+        duty_cycle * period with pulser_ch HIGH, the rest with it LOW. always_on_ch (plus
+        gradient_mode_ch with gradient_mode=1) is HIGH for the whole period. No laser, no
+        microwave, no gate. The wire current amplitude is set by the DAQ voltages, as usual.
+
+        - period         : repetition period in s (the block is padded at its end, pulser
+                            OFF, to the pulse generator's waveform granularity)
+        - duty_cycle     : fraction of the period with the pulser ON, 0 < duty_cycle <= 1
+                            (1 = continuously on)
+        - pulser_ch      : pulser trigger (AWG marker), e.g. 'd_ch3'; several channels as
+                            a comma-separated string, e.g. 'd_ch2,d_ch3,d_ch4'
+        - gradient_mode  : 0 -> normal mode (daq_1 drives the board), 1 -> gradient mode
+                            (gradient_mode_ch HIGH, daq_2 drives the board)
+
+        Note: the AWG is re-triggered every loop, so with duty_cycle = 1 the pulser channel
+        may dip briefly between plays.
+        """
+        created_blocks = list()
+        created_ensembles = list()
+        created_sequences = list()
+
+        if not 0 < duty_cycle <= 1:
+            self.log.error('duty_cycle must be in (0, 1] (got {0}); using 1.'.format(duty_cycle))
+            duty_cycle = 1.0
+        always_on_channels = [always_on_ch]
+        if gradient_mode == 1:
+            always_on_channels.append(gradient_mode_ch)
+        elif gradient_mode != 0:
+            self.log.error('gradient_mode must be 0 or 1 (got {0}); treating as 0.'.format(gradient_mode))
+
+        on_length = duty_cycle * period
+        off_length = period - on_length
+        block = PulseBlock(name=name)
+        block.append(self._get_pulser_on_idle_element(length=on_length, increment=0,
+                                                      always_on_channel=always_on_channels,
+                                                      pulser_channel=pulser_ch))
+        if off_length > 0:
+            block.append(self._get_pulser_off_idle_element(length=off_length, increment=0,
+                                                           always_on_channel=always_on_channels))
+        self._pad_ensemble_to_granularity(block, on=duty_cycle >= 1,
+                                          always_on_channel=always_on_channels, pulser_channel=pulser_ch)
+        created_blocks.append(block)
+        block_ensemble = PulseBlockEnsemble(name=name, rotating_frame=False)
+        block_ensemble.append((block.name, 0))
+        created_ensembles.append(block_ensemble)
+        return created_blocks, created_ensembles, created_sequences
+
     def generate_laser_mw_gate_on(self, name='laser_mw_gate_on', length=3.0e-6):
             """Generates a laser and microwave pulse block ensemble.
     
