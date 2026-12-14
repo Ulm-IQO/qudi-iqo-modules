@@ -24,6 +24,8 @@ If not, see <https://www.gnu.org/licenses/>.
 import copy
 import io
 import os
+import random
+import threading
 import time
 try:
     import pyvisa as visa
@@ -124,6 +126,12 @@ class AWG7k(PulserInterface):
         self._marker_byte_dict = {0: b'\x00', 1: b'\x01', 2: b'\x02', 3: b'\x03'}
         self._event_triggers = {'OFF': 'OFF', 'ON': 'ON'}
 
+        # Serializes all VISA traffic: the sequence generator and the pulsed measurement logic
+        # run in different threads and both reach this module (via the interfuse). Without
+        # the lock, one thread's query could read the other's answer and shift all following
+        # answers out of step.
+        self._visa_lock = threading.RLock()
+
         # Upload speed-ups (see write_waveform / write_sequence):
         # Persistent FTP session, reconnected on demand by _ftp_run().
         self._ftp = None
@@ -149,6 +157,10 @@ class AWG7k(PulserInterface):
         try:
             self.awg = self._rm.open_resource(self._visa_address)
             self.awg.timeout = self._visa_timeout * 1000
+            # Discard any stale answer left in the AWG output queue (e.g. from an interrupted
+            # previous session); otherwise the first queries below would read it.
+            self._device_clear()
+            self._resync_answers()
         except:
             self.awg = None
             self.log.error(
@@ -1502,6 +1514,61 @@ class AWG7k(PulserInterface):
             self._constraints_cache = None  # sample-rate / length limits depend on it
         return self.get_interleave()
 
+    def _device_clear(self):
+        """ VISA device clear: aborts pending I/O and empties the AWG output queue, so a stale or
+        late answer cannot be read by a later query. Never raises. """
+        try:
+            with self._visa_lock:
+                self.awg.clear()
+        except Exception as exc:
+            self.log.warning('VISA device clear failed: {0}'.format(exc))
+
+    def _resync_answers(self, max_reads=100):
+        """
+        Brings queries and answers back in step. Device clear does not reliably empty the
+        AWG7000 output queue over this connection, so a stale answer can survive and shift every
+        following answer by one (e.g. *OPT? returning the *IDN? string), even across qudi
+        restarts.
+
+        Writes a random marker into the event status enable register (*ESE, only affects status
+        reporting), queries it back and discards every answer read before the marker. A second
+        marker then has to come back immediately, confirming the sync. *ESE is reset to 0.
+
+        @return bool: True if in sync afterwards. Never raises.
+        """
+        try:
+            with self._visa_lock:
+                old_timeout = self.awg.timeout
+                self.awg.timeout = min(old_timeout, 5000)
+                try:
+                    discarded = list()
+                    for attempt in range(2):
+                        marker = random.randint(101, 254)
+                        self.awg.write('*ESE {0:d}'.format(marker))
+                        self.awg.write('*ESE?')
+                        for _ in range(max_reads if attempt == 0 else 1):
+                            answer = self.awg.read().strip()
+                            try:
+                                if int(float(answer)) == marker:
+                                    break
+                            except ValueError:
+                                pass
+                            discarded.append(answer)
+                        else:
+                            self.log.error('Could not resynchronize AWG answers (marker {0} not '
+                                           'returned). Discarded: {1}'.format(marker, discarded))
+                            return False
+                    self.awg.write('*ESE 0')
+                finally:
+                    self.awg.timeout = old_timeout
+            if discarded:
+                self.log.warning('AWG answers were out of step; discarded {0} stale answer(s): '
+                                 '{1}'.format(len(discarded), discarded))
+            return True
+        except Exception as exc:
+            self.log.error('Resynchronizing AWG answers failed: {0}'.format(exc))
+            return False
+
     def write(self, command):
         """ Sends a command string to the device.
 
@@ -1510,7 +1577,8 @@ class AWG7k(PulserInterface):
         @return int: error code (0:OK, -1:error)
         """
         try:
-            bytes_written = self.awg.write(command)
+            with self._visa_lock:
+                bytes_written = self.awg.write(command)
         except Exception as exc:
             self.log.error(
                 'VISA write failed for command "{0}": {1}'.format(command, exc)
@@ -1525,7 +1593,15 @@ class AWG7k(PulserInterface):
 
         @return string: the answer of the device to the 'question' in a string
         """
-        answer = self.awg.query(question)
+        with self._visa_lock:
+            try:
+                answer = self.awg.query(question)
+            except Exception:
+                # A timed-out/failed query may still deliver its answer later; drop it so it
+                # cannot be read as the answer to the next query.
+                self._device_clear()
+                self._resync_answers()
+                raise
         answer = answer.strip()
         answer = answer.rstrip('\n')
         answer = answer.rstrip()
@@ -1541,6 +1617,7 @@ class AWG7k(PulserInterface):
         self.write('*WAI')
         self._waveform_names_cache = None
         self._sample_rate_cache = None
+        self._constraints_cache = None
         return 0
 
     def set_lowpass_filter(self, a_ch, cutoff_freq):
