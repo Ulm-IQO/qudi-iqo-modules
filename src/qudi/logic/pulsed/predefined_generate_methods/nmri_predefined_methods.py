@@ -73,6 +73,43 @@ class NMRIPredefinedGenerator(PredefinedGeneratorBase):
     #                                    Generation methods                                        #
     ################################################################################################
 
+    def generate_white_light_on(self, name='white_light_on', length=3.0e-6, channel='d_ch5'):
+        """Generates a white light pulse block ensemble.
+
+        Parameters
+        ----------
+        name : str
+            Name of the PulseBlockEnsemble to be generated.
+        length : float
+            White light pulse duration in seconds.
+        channel : str
+            The channel on which the white light pulse should be generated.
+
+        Returns
+        -------
+        created_blocks : list
+            List of PulseBlock objects created.
+        created_ensembles : list
+            List of PulseBlockEnsemble objects created.
+        created_sequences : list
+            List of PulseSequence objects created.
+        """
+        created_blocks = list()
+        created_ensembles = list()
+        created_sequences = list()
+
+        # create the trigger element
+        trigger_element = self._get_trigger_element(length=length, increment=0, channels=channel)
+        # Create block and append to created_blocks list
+        white_light_block = PulseBlock(name=name)
+        white_light_block.append(trigger_element)
+        created_blocks.append(white_light_block)
+        # Create block ensemble and append to created_ensembles list
+        block_ensemble = PulseBlockEnsemble(name=name, rotating_frame=False)
+        block_ensemble.append((white_light_block.name, 0))
+        created_ensembles.append(block_ensemble)
+        return created_blocks, created_ensembles, created_sequences
+
     def generate_nmri_rabi(self, name='nmri_rabi', tau_start=10.0e-9, tau_step=10.0e-9,
                            num_of_points=50, alternating=False, alternating_mode=1,
                            repolarization_time=0.0):
