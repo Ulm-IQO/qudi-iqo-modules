@@ -93,12 +93,12 @@ jobs:
     needs: [make-matrix, check-package-updates]
     if: ${{ needs.check-package-updates.outputs.updates-available == 'true' }}
     runs-on: windows-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       max-parallel: 1
       matrix:
         python-version: ${{ fromJson(needs.make-matrix.outputs.matrix) }}
-
 
     steps:
     - uses: actions/checkout@v5
