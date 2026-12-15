@@ -48,9 +48,9 @@ jobs:
   test:
     needs: find_artifact_id
     runs-on: windows-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
-
 
     steps:
     - uses: actions/checkout@v5
