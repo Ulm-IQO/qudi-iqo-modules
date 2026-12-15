@@ -27,6 +27,7 @@ import pytest
 import sys
 import time
 import subprocess
+import tempfile
 from PySide6 import QtWidgets
 from contextlib import contextmanager
 from qudi.core import application
@@ -35,7 +36,7 @@ from qudi.core.qudikernel import QudiKernelClient
 
 
 CONFIG = os.path.join(os.getcwd(),'tests/test.cfg')
-
+QUDI_STDOUT_LOG = os.path.join(tempfile.gettempdir(), 'qudi_test_stdout.log')
 
 @pytest.fixture(scope="module")
 def qt_app():
@@ -107,8 +108,9 @@ def qudi_gui():
     """
     proc = subprocess.Popen(
         [sys.executable, "-m", "qudi.core", "--config", str(CONFIG)],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+       stdout=open(QUDI_STDOUT_LOG, 'a'), stderr=subprocess.STDOUT, text=True, bufsize=1
     )
+            
     time.sleep(3)
     try:
         yield proc
@@ -147,7 +149,7 @@ def _qudi_session_cm():
     """
     proc = subprocess.Popen(
         [sys.executable, "-m", "qudi.core", "--config", str(CONFIG)],
-        stdout=subprocess.PIPE,
+        stdout=open(QUDI_STDOUT_LOG, 'a'),
         stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
