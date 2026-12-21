@@ -27,16 +27,12 @@ from qudi.core.connector import Connector
 from qudi.core.module import LogicBase
 from qudi.logic.pulsed.pulsed_measurement_logic import PulsedMeasurementLogic
 from qudi.logic.pulsed.sequence_generator_logic import SequenceGeneratorLogic
-from qudi.logic.pulsed.pulsed_data.pulsed_master_logic_data import PulsedMasterStatus, FitContainers
 from qudi.logic.pulsed.pulsed_data.pulsed_measurement_logic_data import (
     FastCounterSettings,
     MicrowaveSettings,
     ReadoutSettings,
 )
-from qudi.logic.pulsed.pulsed_data.sequence_generator_logic_data import (
-    generation_parameters_class,
-    PulseGeneratorSettings,
-)
+from qudi.logic.pulsed.pulsed_data.sequence_generator_logic_data import PulseGeneratorSettings
 from qudi.logic.pulsed.pulsed_data.settings_coercion import SettingsTypeError, as_settings_dict
 
 
@@ -136,14 +132,23 @@ class PulsedMasterLogic(LogicBase):
         super().__init__(*args, **kwargs)
 
         # Container serving as status register
-        self.status_dict = PulsedMasterStatus()
+        self.status_dict = dict()
 
     def on_activate(self):
         """ Initialisation performed during activation of the module.
         """
 
         # Initialize status register
-        self.status_dict = PulsedMasterStatus()
+        self.status_dict = {'sampling_ensemble_busy': False,
+                            'sampling_sequence_busy': False,
+                            'sampload_busy': False,
+                            'loading_busy': False,
+                            'pulser_running': False,
+                            'measurement_running': False,
+                            'microwave_running': False,
+                            'predefined_generation_busy': False,
+                            'fitting_busy': False,
+                            'benchmark_busy': False}
 
         # Connect signals controlling PulsedMeasurementLogic
         self.sigDoFit.connect(
@@ -242,10 +247,6 @@ class PulsedMasterLogic(LogicBase):
             self.sigGeneratorSettingsUpdated, QtCore.Qt.ConnectionType.QueuedConnection)
         self.sequencegeneratorlogic().sigSamplingSettingsUpdated.connect(
             self.sigSamplingSettingsUpdated, QtCore.Qt.ConnectionType.QueuedConnection)
-        self.sequencegeneratorlogic().sigGeneratorSettingsUpdated.connect(
-            self._refresh_measurement_logic_generator_settings, QtCore.Qt.ConnectionType.QueuedConnection)
-        self.sequencegeneratorlogic().sigSamplingSettingsUpdated.connect(
-            self._refresh_measurement_logic_generator_settings, QtCore.Qt.ConnectionType.QueuedConnection)
         self.sequencegeneratorlogic().sigPredefinedSequenceGenerated.connect(
             self.predefined_sequence_generated, QtCore.Qt.ConnectionType.QueuedConnection)
         self.sequencegeneratorlogic().sigSampleEnsembleComplete.connect(
@@ -407,8 +408,7 @@ class PulsedMasterLogic(LogicBase):
 
     @property
     def fit_containers(self):
-        return FitContainers(primary=self.pulsedmeasurementlogic().fc,
-                             alternative=self.pulsedmeasurementlogic().alt_fc)
+        return self.pulsedmeasurementlogic().fc, self.pulsedmeasurementlogic().alt_fc
 
     @property
     def fit_config_model(self):
@@ -553,7 +553,7 @@ class PulsedMasterLogic(LogicBase):
         @param is_running:
         """
         if isinstance(is_running, bool):
-            self.status_dict.microwave_running = is_running
+            self.status_dict['microwave_running'] = is_running
             self.sigExtMicrowaveRunningUpdated.emit(is_running)
         return
 
@@ -574,7 +574,7 @@ class PulsedMasterLogic(LogicBase):
         @param is_running:
         """
         if isinstance(is_running, bool):
-            self.status_dict.pulser_running = is_running
+            self.status_dict['pulser_running'] = is_running
             self.sigPulserRunningUpdated.emit(is_running)
         return
 
@@ -608,7 +608,7 @@ class PulsedMasterLogic(LogicBase):
         @param is_paused:
         """
         if isinstance(is_running, bool) and isinstance(is_paused, bool):
-            self.status_dict.measurement_running = is_running
+            self.status_dict['measurement_running'] = is_running
             self.sigMeasurementStatusUpdated.emit(is_running, is_paused)
         return
 
@@ -621,7 +621,7 @@ class PulsedMasterLogic(LogicBase):
         @param bool use_alternative_data:
         """
         if isinstance(fit_function, str) and isinstance(use_alternative_data, bool):
-            self.status_dict.fitting_busy = True
+            self.status_dict['fitting_busy'] = True
             self.sigDoFit.emit(fit_function, use_alternative_data)
         return
 
@@ -631,36 +631,17 @@ class PulsedMasterLogic(LogicBase):
 
         @return:
         """
-        self.status_dict.fitting_busy = False
+        self.status_dict['fitting_busy'] = False
         self.sigFitUpdated.emit(fit_name, fit_result, use_alternative_data)
         return
 
     @QtCore.Slot()
     def benchmark_completed(self):
-        self.status_dict.benchmark_busy = False
-
-    def get_pulsed_measurement(self):
-        """Full data+metadata snapshot of the current measurement, combining both
-        sub-modules' state.
-
-        Returns
-        -------
-        PulsedMeasurement
-            Snapshot built from independent copies (see
-            PulsedMeasurementLogic.get_pulsed_measurement())
-        """
-        ensembles, blocks = self.sequencegeneratorlogic().resolve_asset_closure(
-            self.pulsedmeasurementlogic().loaded_asset
-        )
-        return self.pulsedmeasurementlogic().get_pulsed_measurement(
-            generator_settings=self.sequencegeneratorlogic().generator_settings,
-            ensembles=ensembles,
-            blocks=blocks,
-        )
+        self.status_dict['benchmark_busy'] = False
 
     def save_measurement_data(self, tag=None, notes=None, file_path=None, storage_cls=None,
                               with_error=True, save_laser_pulses=True, save_pulsed_measurement=True,
-                              save_figure=None, save_measurement_snapshot=False):
+                              save_figure=None):
         """ Prepare data to be saved and create a proper plot of the data.
         Combines the current SequenceGeneratorLogic settings with the measurement logic's own
         settings/data before handing off
@@ -684,15 +665,11 @@ class PulsedMasterLogic(LogicBase):
             Select whether a thumbnail plot should be saved.
         notes : str
             Optional, string that is included in the metadata "as-is" without a field.
-        save_measurement_snapshot : bool
-            Optional, additionally pickle the complete
-            PulsedMeasurement snapshot (settings + data + the loaded sequence/ensemble) to a
-            single '.pulsedmeasurement' file - see PulsedMeasurementLogic.save_measurement_data().
         """
-        still_busy = (self.status_dict.loading_busy
-                      or self.status_dict.sampload_busy
-                      or self.status_dict.sampling_ensemble_busy
-                      or self.status_dict.sampling_sequence_busy)
+        still_busy = (self.status_dict['loading_busy']
+                      or self.status_dict['sampload_busy']
+                      or self.status_dict['sampling_ensemble_busy']
+                      or self.status_dict['sampling_sequence_busy'])
         if still_busy:
             self.log.error('Can not save measurement data while a load/sample operation is still '
                            'in progress. The currently loaded asset\'s settings have not fully '
@@ -712,7 +689,6 @@ class PulsedMasterLogic(LogicBase):
             save_pulsed_measurement=save_pulsed_measurement,
             save_figure=save_figure,
             notes=notes,
-            save_measurement_snapshot=save_measurement_snapshot,
             ensembles=ensembles,
             blocks=blocks,
             generator_settings=self.sequencegeneratorlogic().generator_settings,
@@ -778,16 +754,16 @@ class PulsedMasterLogic(LogicBase):
     #######################################################################
     @QtCore.Slot()
     def clear_pulse_generator(self):
-        still_busy = (self.status_dict.sampling_ensemble_busy
-                      or self.status_dict.sampling_sequence_busy
-                      or self.status_dict.loading_busy
-                      or self.status_dict.sampload_busy)
+        still_busy = (self.status_dict['sampling_ensemble_busy']
+                      or self.status_dict['sampling_sequence_busy']
+                      or self.status_dict['loading_busy']
+                      or self.status_dict['sampload_busy'])
         if still_busy:
             self.log.error('Can not clear pulse generator. Sampling/Loading still in progress.')
-        elif self.status_dict.measurement_running:
+        elif self.status_dict['measurement_running']:
             self.log.error('Can not clear pulse generator. Measurement is still running.')
         else:
-            if self.status_dict.pulser_running:
+            if self.status_dict['pulser_running']:
                 self.log.warning('Can not clear pulse generator while it is still running. '
                                  'Turned off.')
                 self.pulsedmeasurementlogic().pulse_generator_off()
@@ -797,26 +773,26 @@ class PulsedMasterLogic(LogicBase):
     @QtCore.Slot(str)
     @QtCore.Slot(str, bool)
     def sample_ensemble(self, ensemble_name, with_load=False):
-        already_busy = (self.status_dict.sampling_ensemble_busy
-                        or self.status_dict.sampling_sequence_busy
+        already_busy = (self.status_dict['sampling_ensemble_busy']
+                        or self.status_dict['sampling_sequence_busy']
                         or self.sequencegeneratorlogic().module_state() == 'locked')
         if already_busy:
             self.log.error('Sampling of a different asset already in progress.\n'
                            'PulseBlockEnsemble "{0}" not sampled!'.format(ensemble_name))
         else:
             if with_load:
-                self.status_dict.sampload_busy = True
-            self.status_dict.sampling_ensemble_busy = True
+                self.status_dict['sampload_busy'] = True
+            self.status_dict['sampling_ensemble_busy'] = True
             self.sigSampleBlockEnsemble.emit(ensemble_name)
         return
 
     @QtCore.Slot(object)
     def sample_ensemble_finished(self, ensemble):
-        self.status_dict.sampling_ensemble_busy = False
+        self.status_dict['sampling_ensemble_busy'] = False
         self.sigSampleEnsembleComplete.emit(ensemble)
-        if self.status_dict.sampload_busy and not self.status_dict.sampling_sequence_busy:
+        if self.status_dict['sampload_busy'] and not self.status_dict['sampling_sequence_busy']:
             if ensemble is None:
-                self.status_dict.sampload_busy = False
+                self.status_dict['sampload_busy'] = False
                 self.sigLoadedAssetUpdated.emit(*self.loaded_asset)
             else:
                 self.load_ensemble(ensemble.name)
@@ -825,26 +801,26 @@ class PulsedMasterLogic(LogicBase):
     @QtCore.Slot(str)
     @QtCore.Slot(str, bool)
     def sample_sequence(self, sequence_name, with_load=False):
-        already_busy = (self.status_dict.sampling_ensemble_busy
-                        or self.status_dict.sampling_sequence_busy
+        already_busy = (self.status_dict['sampling_ensemble_busy']
+                        or self.status_dict['sampling_sequence_busy']
                         or self.sequencegeneratorlogic().module_state() == 'locked')
         if already_busy:
             self.log.error('Sampling of a different asset already in progress.\n'
                            'PulseSequence "{0}" not sampled!'.format(sequence_name))
         else:
             if with_load:
-                self.status_dict.sampload_busy = True
-            self.status_dict.sampling_sequence_busy = True
+                self.status_dict['sampload_busy'] = True
+            self.status_dict['sampling_sequence_busy'] = True
             self.sigSampleSequence.emit(sequence_name)
         return
 
     @QtCore.Slot(object)
     def sample_sequence_finished(self, sequence):
-        self.status_dict.sampling_sequence_busy = False
+        self.status_dict['sampling_sequence_busy'] = False
         self.sigSampleSequenceComplete.emit(sequence)
-        if self.status_dict.sampload_busy:
+        if self.status_dict['sampload_busy']:
             if sequence is None:
-                self.status_dict.sampload_busy = False
+                self.status_dict['sampload_busy'] = False
                 self.sigLoadedAssetUpdated.emit(*self.loaded_asset)
             else:
                 self.load_sequence(sequence.name)
@@ -852,17 +828,17 @@ class PulsedMasterLogic(LogicBase):
 
     @QtCore.Slot(str)
     def load_ensemble(self, ensemble_name):
-        if self.status_dict.loading_busy:
+        if self.status_dict['loading_busy']:
             self.log.error('Loading of a different asset already in progress.\n'
                            'PulseBlockEnsemble "{0}" not loaded!'.format(ensemble_name))
             self.loaded_asset_updated(*self.loaded_asset)
-        elif self.status_dict.measurement_running:
+        elif self.status_dict['measurement_running']:
             self.log.error('Loading of ensemble not possible while measurement is running.\n'
                            'PulseBlockEnsemble "{0}" not loaded!'.format(ensemble_name))
             self.loaded_asset_updated(*self.loaded_asset)
         else:
-            self.status_dict.loading_busy = True
-            if self.status_dict.pulser_running:
+            self.status_dict['loading_busy'] = True
+            if self.status_dict['pulser_running']:
                 self.log.warning('Can not load new asset into pulse generator while it is still '
                                  'running. Turned off.')
                 self.pulsedmeasurementlogic().pulse_generator_off()
@@ -871,32 +847,22 @@ class PulsedMasterLogic(LogicBase):
 
     @QtCore.Slot(str)
     def load_sequence(self, sequence_name):
-        if self.status_dict.loading_busy:
+        if self.status_dict['loading_busy']:
             self.log.error('Loading of a different asset already in progress.\n'
                            'PulseSequence "{0}" not loaded!'.format(sequence_name))
             self.loaded_asset_updated(*self.loaded_asset)
-        elif self.status_dict.measurement_running:
+        elif self.status_dict['measurement_running']:
             self.log.error('Loading of sequence not possible while measurement is running.\n'
                            'PulseSequence "{0}" not loaded!'.format(sequence_name))
             self.loaded_asset_updated(*self.loaded_asset)
         else:
-            self.status_dict.loading_busy = True
-            if self.status_dict.pulser_running:
+            self.status_dict['loading_busy'] = True
+            if self.status_dict['pulser_running']:
                 self.log.warning('Can not load new asset into pulse generator while it is still '
                                  'running. Turned off.')
                 self.pulsedmeasurementlogic().pulse_generator_off()
             self.sigLoadSequence.emit(sequence_name)
         return
-
-    @QtCore.Slot(str, str)
-    def _refresh_measurement_logic_generator_settings(self, _changed_dict=None):
-        """Slot for SequenceGeneratorLogic.sigGeneratorSettingsUpdated/sigSamplingSettingsUpdated -
-        pushes the current generator_settings into PulsedMeasurementLogic's held PulsedMeasurement
-        (see PulsedMeasurementLogic.refresh_generator_settings()). The emitted dict itself isn't
-        used - both signals just indicate "something changed", so this always re-fetches the
-        current, complete generator_settings rather than trying to patch in only what changed.
-        """
-        self.pulsedmeasurementlogic().refresh_generator_settings(self.sequencegeneratorlogic().generator_settings)
 
     @QtCore.Slot(str, str)
     def loaded_asset_updated(self, asset_name, asset_type):
@@ -905,8 +871,8 @@ class PulsedMasterLogic(LogicBase):
         @param asset_type:
         @return:
         """
-        self.status_dict.sampload_busy = False
-        self.status_dict.loading_busy = False
+        self.status_dict['sampload_busy'] = False
+        self.status_dict['loading_busy'] = False
         self.sigLoadedAssetUpdated.emit(asset_name, asset_type)
         # Transfer sequence information from PulseBlockEnsemble or PulseSequence to
         # PulsedMeasurementLogic to be able to invoke measurement settings from them
@@ -922,8 +888,6 @@ class PulsedMasterLogic(LogicBase):
             object_instance = None
 
         self.pulsedmeasurementlogic().loaded_asset = object_instance
-        ensembles, blocks = self.sequencegeneratorlogic().resolve_asset_closure(object_instance)
-        self.pulsedmeasurementlogic().refresh_loaded_asset_closure(ensembles, blocks)
         return
 
     @QtCore.Slot(object)
@@ -984,8 +948,7 @@ class PulsedMasterLogic(LogicBase):
         @param ensemble_name:
         @return:
         """
-        if (self.status_dict.pulser_running and self.loaded_asset.name == ensemble_name
-                and self.loaded_asset.asset_type == 'PulseBlockEnsemble'):
+        if self.status_dict['pulser_running'] and self.loaded_asset[0] == ensemble_name and self.loaded_asset[1] == 'PulseBlockEnsemble':
             self.log.error('Can not delete PulseBlockEnsemble "{0}" since the corresponding '
                            'waveform(s) is(are) currently loaded and running.'
                            ''.format(ensemble_name))
@@ -998,7 +961,7 @@ class PulsedMasterLogic(LogicBase):
         """
         Helper method to delete all pulse block ensembles at once.
         """
-        if self.status_dict.pulser_running or self.status_dict.measurement_running:
+        if self.status_dict['pulser_running'] or self.status_dict['measurement_running']:
             self.log.error('Can not delete all PulseBlockEnsembles. Pulse generator is currently '
                            'running or measurement is in progress.')
         else:
@@ -1014,8 +977,7 @@ class PulsedMasterLogic(LogicBase):
         @param sequence_name:
         @return:
         """
-        if (self.status_dict.pulser_running and self.loaded_asset.name == sequence_name
-                and self.loaded_asset.asset_type == 'PulseSequence'):
+        if self.status_dict['pulser_running'] and self.loaded_asset[0] == sequence_name and self.loaded_asset[1] == 'PulseSequence':
             self.log.error('Can not delete PulseSequence "{0}" since the corresponding sequence is '
                            'currently loaded and running.'.format(sequence_name))
         else:
@@ -1027,7 +989,7 @@ class PulsedMasterLogic(LogicBase):
         """
         Helper method to delete all pulse sequences at once.
         """
-        if self.status_dict.pulser_running or self.status_dict.measurement_running:
+        if self.status_dict['pulser_running'] or self.status_dict['measurement_running']:
             self.log.error('Can not delete all PulseSequences. Pulse generator is currently '
                            'running or measurement is in progress.')
         else:
@@ -1064,20 +1026,19 @@ class PulsedMasterLogic(LogicBase):
         return
 
     @QtCore.Slot(dict)
-    def set_generation_parameters(self, settings=None, **kwargs):
+    def set_generation_parameters(self, settings_dict=None, **kwargs):
         """
-        Either accept a GenerationParameters instance or a settings dictionary as positional
-        argument, or keyword arguments. If both are present both are being used by updating the
-        settings_dict with kwargs. The keyword arguments take precedence over the items in
-        settings_dict if there are conflicting names.
+        Either accept a settings dictionary as positional argument or keyword arguments.
+        If both are present both are being used by updating the settings_dict with kwargs.
+        The keyword arguments take precedence over the items in settings_dict if there are
+        conflicting names.
 
-        Parameters
-        ----------
-        settings : GenerationParameters or dict or None
-        kwargs
+        @param settings_dict:
+        @param kwargs:
+        @return:
         """
         try:
-            settings_dict = as_settings_dict(settings, kwargs, generation_parameters_class())
+            settings_dict = as_settings_dict(settings_dict, kwargs)
         except SettingsTypeError as err:
             self.log.error(f'Unable to change generation parameters. {err}')
             return
@@ -1101,9 +1062,9 @@ class PulsedMasterLogic(LogicBase):
         """
         if not isinstance(kwarg_dict, dict):
             kwarg_dict = dict()
-        self.status_dict.predefined_generation_busy = True
+        self.status_dict['predefined_generation_busy'] = True
         if sample_and_load:
-            self.status_dict.sampload_busy = True
+            self.status_dict['sampload_busy'] = True
         self.sigGeneratePredefinedSequence.emit(generator_method_name, kwarg_dict)
         return
 
@@ -1118,11 +1079,11 @@ class PulsedMasterLogic(LogicBase):
             Whether the generate method returned any PulseSequence. Not to be confused with
             PulseSequence.is_sequence, which asks whether a given *object* is a sequence.
         """
-        self.status_dict.predefined_generation_busy = False
+        self.status_dict['predefined_generation_busy'] = False
         if asset_name is None:
-            self.status_dict.sampload_busy = False
+            self.status_dict['sampload_busy'] = False
         self.sigPredefinedSequenceGenerated.emit(asset_name, produced_sequence)
-        if self.status_dict.sampload_busy:
+        if self.status_dict['sampload_busy']:
             if produced_sequence:
                 self.sample_sequence(asset_name, True)
             else:

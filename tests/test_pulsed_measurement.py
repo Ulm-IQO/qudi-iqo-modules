@@ -1,6 +1,5 @@
 import dataclasses
 import math
-import pickle
 import types
 
 import numpy as np
@@ -9,7 +8,6 @@ from qudi.util.datastorage import TextDataStorage
 
 from qudi.logic.pulsed.pulse_objects import PulseBlock, PulseBlockElement, PulseBlockEnsemble, PulseSequence
 from qudi.logic.pulsed.pulsed_data.pulsed_measurement_logic_data import (
-    ExecutionState,
     GenerationMethodParameters,
     PulsedMeasurementData,
     PulsedMeasurementSettings,
@@ -37,66 +35,6 @@ def _sample_data():
         elapsed_time=12.5,
         elapsed_sweeps=3,
     )
-
-
-def test_pulsed_measurement_round_trip_with_generator_settings():
-    measurement = PulsedMeasurement(
-        metadata=PulsedMetadata(
-            settings=Settings(
-                measurement_settings=_default_measurement_settings(),
-                generator_settings=_default_generator_settings(),
-            ),
-        ),
-        data=_sample_data(),
-    )
-
-    restored = PulsedMeasurement.from_dict(measurement.to_dict())
-
-    # Settings containing numpy arrays can't be compared with ==, so check a few fields.
-    assert (
-        restored.metadata.settings.generator_settings.generation_parameters
-        == _default_generator_settings().generation_parameters
-    )
-    assert restored.data.elapsed_sweeps == 3
-    assert restored.data.elapsed_time == 12.5
-    assert np.array_equal(restored.data.raw_data, measurement.data.raw_data)
-    # Fit results are not restored by from_dict(), since lmfit results can't be rebuilt.
-    assert restored.metadata.fit_results.primary is None
-    assert restored.metadata.fit_results.alternative is None
-    # Nothing was loaded, so the pulse objects are empty.
-    assert restored.metadata.objects.loaded_asset is None
-    assert restored.metadata.objects.loaded_sequence is None
-    assert restored.metadata.objects.loaded_ensemble is None
-    assert restored.metadata.objects.ensembles == {}
-    assert restored.metadata.objects.blocks == {}
-
-
-def test_pulsed_measurement_round_trip_without_generator_settings_or_data():
-    measurement = PulsedMeasurement(
-        metadata=PulsedMetadata(
-            settings=Settings(measurement_settings=_default_measurement_settings())
-        )
-    )
-
-    restored = PulsedMeasurement.from_dict(measurement.to_dict())
-
-    assert restored.metadata.settings.generator_settings is None
-    assert restored.data is None
-
-
-def test_execution_state_tracks_pause_and_timing():
-    state = ExecutionState()
-    state.start()
-    assert state.is_paused is False
-    # Not == 0.0: time.time() on Windows is precise enough (Python 3.13+) that two calls
-    # around start() usually differ.
-    assert 0.0 <= state.elapsed_time < 0.1
-
-    state.pause()
-    assert state.is_paused is True
-
-    state.unpause()
-    assert state.is_paused is False
 
 
 def test_pulsed_measurement_settings_from_dict_tolerates_missing_keys():
@@ -202,8 +140,8 @@ def test_pulsed_measurement_settings_migrates_legacy_status_dict():
 
 
 def test_sequence_generator_settings_migrates_legacy_status_dict():
-    # Status file from before the refactor: three separate StatusVars instead of
-    # '_generator_settings'. The YAML loader already turns pulse_envelope into a
+    # Status file from before the refactor: '_generation_parameters' instead of
+    # '_generator_settings'. The benchmark StatusVars are unchanged and load as before. The YAML loader already turns pulse_envelope into a
     # PulseEnvelope.
     legacy_raw = {
         '_generation_parameters': {
@@ -239,116 +177,13 @@ def test_sequence_generator_settings_migrates_legacy_status_dict():
 
     migrated = SequenceGeneratorSettings.from_legacy_dict(legacy_raw)
 
-    assert migrated.generation_parameters.laser_channel == 'd_ch2'
-    assert migrated.generation_parameters.microwave_frequency == 2.9e9
-    assert migrated.generation_parameters.microwave_amplitude == 0.25
-    assert migrated.generation_parameters.rabi_period == 80e-9
-    assert migrated.generation_parameters.optimal_control_assets_path == 'C:\\some\\path'
-    # pulser_benchmarks is migrated by the logic module itself, so it isn't tested here.
+    assert migrated.generation_parameters['laser_channel'] == 'd_ch2'
+    assert migrated.generation_parameters['microwave_frequency'] == 2.9e9
+    assert migrated.generation_parameters['microwave_amplitude'] == 0.25
+    assert migrated.generation_parameters['rabi_period'] == 80e-9
+    assert migrated.generation_parameters['optimal_control_assets_path'] == 'C:\\some\\path'
     # pulse_generator_settings wasn't saved in the old format; it is read from hardware.
     assert migrated.pulse_generator_settings == _default_generator_settings().pulse_generator_settings
-
-
-def test_measurement_snapshot_pickle_round_trip(tmp_path):
-    # Same file that save_measurement_data(save_measurement_snapshot=True) writes.
-    data = _sample_data()
-    snapshot = PulsedMeasurement(
-        metadata=PulsedMetadata(
-            settings=Settings(
-                measurement_settings=_default_measurement_settings(),
-                generator_settings=_default_generator_settings(),
-            ),
-        ),
-        data=data,
-    )
-
-    file_path = tmp_path / 'test.pulsedmeasurement'
-    with open(file_path, 'wb') as snapshot_file:
-        pickle.dump(snapshot, snapshot_file)
-
-    restored = PulsedMeasurementLogic.load_measurement_snapshot(str(file_path))
-
-    assert isinstance(restored, PulsedMeasurement)
-    assert restored.data.elapsed_sweeps == 3
-    assert restored.data.elapsed_time == 12.5
-    assert np.array_equal(restored.data.raw_data, data.raw_data)
-    assert (
-        restored.metadata.settings.generator_settings.generation_parameters
-        == _default_generator_settings().generation_parameters
-    )
-    assert restored.metadata.objects.loaded_asset is None
-
-
-def _snapshot_with(objects):
-    return PulsedMeasurement(
-        metadata=PulsedMetadata(
-            settings=Settings(
-                measurement_settings=_default_measurement_settings(),
-                generator_settings=_default_generator_settings(),
-            ),
-            objects=objects,
-        ),
-        data=_sample_data(),
-    )
-
-
-def _save_and_load_snapshot(tmp_path, snapshot, name):
-    """Save and load a snapshot like save_measurement_data() and load_measurement_snapshot()."""
-    file_path = tmp_path / f'{name}.pulsedmeasurement'
-    with open(file_path, 'wb') as snapshot_file:
-        pickle.dump(snapshot, snapshot_file)
-    return PulsedMeasurementLogic.load_measurement_snapshot(str(file_path))
-
-
-def test_measurement_snapshot_round_trips_a_loaded_sequence(tmp_path):
-    sequence, _ens_a, saved_ensembles, saved_blocks = _build_closure_fixtures()
-
-    class _FakeLog:
-        def warning(self, msg):
-            pass
-
-    ensembles, blocks = _resolve_asset_closure(sequence, saved_ensembles, saved_blocks, _FakeLog())
-    restored = _save_and_load_snapshot(
-        tmp_path,
-        _snapshot_with(PulseObjects(loaded_asset=sequence.copy(), ensembles=ensembles, blocks=blocks)),
-        'seq',
-    )
-
-    assert isinstance(restored.metadata.objects.loaded_asset, PulseSequence)
-    assert restored.metadata.objects.loaded_sequence is restored.metadata.objects.loaded_asset
-    assert restored.metadata.objects.loaded_ensemble is None
-    assert restored.metadata.objects.loaded_asset.name == 'seq_main'
-    assert set(restored.metadata.objects.ensembles) == {'ens_a', 'ens_b'}
-    assert set(restored.metadata.objects.blocks) == {'blk_1', 'blk_2', 'blk_3'}
-    assert restored.data.elapsed_sweeps == 3
-    assert restored.data.elapsed_time == 12.5
-
-    # nan stays a float in the pickle; the string conversion is only for file headers.
-    upload_speed = restored.metadata.settings.generator_settings.pulse_generator_settings.upload_speed
-    assert isinstance(upload_speed, float) and math.isnan(upload_speed)
-
-
-def test_measurement_snapshot_round_trips_a_loaded_ensemble(tmp_path):
-    _sequence, ens_a, saved_ensembles, saved_blocks = _build_closure_fixtures()
-
-    class _FakeLog:
-        def warning(self, msg):
-            pass
-
-    ensembles, blocks = _resolve_asset_closure(ens_a, saved_ensembles, saved_blocks, _FakeLog())
-    restored = _save_and_load_snapshot(
-        tmp_path,
-        _snapshot_with(PulseObjects(loaded_asset=ens_a.copy(), ensembles=ensembles, blocks=blocks)),
-        'ens',
-    )
-
-    assert isinstance(restored.metadata.objects.loaded_asset, PulseBlockEnsemble)
-    assert restored.metadata.objects.loaded_ensemble is restored.metadata.objects.loaded_asset
-    assert restored.metadata.objects.loaded_sequence is None
-    assert restored.metadata.objects.loaded_asset.name == 'ens_a'
-    assert restored.metadata.objects.ensembles == {}  # nothing to resolve for a bare ensemble
-    assert set(restored.metadata.objects.blocks) == {'blk_1', 'blk_2'}
-    assert restored.data.elapsed_sweeps == 3
 
 
 def _build_closure_fixtures():
@@ -401,77 +236,6 @@ def test_resolve_asset_closure_skips_missing_references():
     assert log.warnings == []
 
 
-def test_pulsed_measurement_closure_round_trip():
-    sequence, _ens_a, saved_ensembles, saved_blocks = _build_closure_fixtures()
-
-    class _FakeLog:
-        def warning(self, msg):
-            pass
-
-    ensembles, blocks = _resolve_asset_closure(sequence, saved_ensembles, saved_blocks, _FakeLog())
-
-    measurement = PulsedMeasurement(
-        metadata=PulsedMetadata(
-            settings=Settings(measurement_settings=_default_measurement_settings()),
-            objects=PulseObjects(loaded_asset=sequence.copy(), ensembles=ensembles, blocks=blocks),
-        ),
-    )
-
-    as_dict = measurement.to_dict()
-    # A loaded sequence goes into 'sequence'.
-    assert set(as_dict['metadata']['objects']) == {'sequence', 'ensembles', 'blocks'}
-    assert as_dict['metadata']['objects']['sequence']['name'] == 'seq_main'
-    assert 'type' not in as_dict['metadata']['objects']['sequence']
-    assert len(as_dict['metadata']['objects']['ensembles']) == 2
-    assert len(as_dict['metadata']['objects']['blocks']) == 3  # blk_2 appears once
-
-    restored = PulsedMeasurement.from_dict(as_dict)
-    assert isinstance(restored.metadata.objects.loaded_asset, PulseSequence)
-    assert restored.metadata.objects.loaded_sequence is restored.metadata.objects.loaded_asset
-    assert restored.metadata.objects.loaded_ensemble is None
-    assert restored.metadata.objects.loaded_asset.name == 'seq_main'
-    assert restored.metadata.objects.loaded_asset.ensemble_list == sequence.ensemble_list
-    assert set(restored.metadata.objects.ensembles) == {'ens_a', 'ens_b'}
-    assert restored.metadata.objects.ensembles['ens_a'].block_list == [('blk_1', 2), ('blk_2', 0)]
-    assert set(restored.metadata.objects.blocks) == {'blk_1', 'blk_2', 'blk_3'}
-    assert restored.metadata.objects.blocks['blk_1'].element_list[0] == blocks['blk_1'].element_list[0]
-
-
-def test_pulsed_measurement_bare_ensemble_closure_round_trip():
-    _sequence, ens_a, saved_ensembles, saved_blocks = _build_closure_fixtures()
-
-    class _FakeLog:
-        def warning(self, msg):
-            pass
-
-    # A bare ensemble is loaded, not a sequence.
-    ensembles, blocks = _resolve_asset_closure(ens_a, saved_ensembles, saved_blocks, _FakeLog())
-    assert ensembles == {}  # nothing to resolve for a bare ensemble
-    assert set(blocks) == {'blk_1', 'blk_2'}
-
-    measurement = PulsedMeasurement(
-        metadata=PulsedMetadata(
-            settings=Settings(measurement_settings=_default_measurement_settings()),
-            objects=PulseObjects(loaded_asset=ens_a.copy(), ensembles=ensembles, blocks=blocks),
-        ),
-    )
-
-    as_dict = measurement.to_dict()
-    # A bare ensemble goes into 'ensembles' and 'sequence' stays empty.
-    assert set(as_dict['metadata']['objects']) == {'sequence', 'ensembles', 'blocks'}
-    assert as_dict['metadata']['objects']['sequence'] == {}
-    assert set(as_dict['metadata']['objects']['ensembles']) == {'ens_a'}
-    assert 'type' not in as_dict['metadata']['objects']['ensembles']['ens_a']
-
-    restored = PulsedMeasurement.from_dict(as_dict)
-    assert isinstance(restored.metadata.objects.loaded_asset, PulseBlockEnsemble)
-    assert restored.metadata.objects.loaded_ensemble is restored.metadata.objects.loaded_asset
-    assert restored.metadata.objects.loaded_sequence is None
-    assert restored.metadata.objects.loaded_asset.name == 'ens_a'
-    assert restored.metadata.objects.ensembles == {}
-    assert set(restored.metadata.objects.blocks) == {'blk_1', 'blk_2'}
-
-
 def test_pulse_objects_dict_keys_are_the_same_for_both_asset_kinds():
     """to_dict() gives the same keys for both kinds; only 'sequence' being empty differs."""
     blk = PulseBlock(name='blk_1', element_list=[PulseBlockElement(init_length_s=1e-6)])
@@ -489,111 +253,6 @@ def test_pulse_objects_dict_keys_are_the_same_for_both_asset_kinds():
     assert from_sequence['sequence']
     assert from_ensemble['sequence'] == {}
     assert set(from_ensemble['ensembles']) == {'ens_a'}
-
-
-def test_pulse_objects_empty_sequence_is_not_mistaken_for_an_ensemble():
-    """A sequence without ensembles is still read back as a sequence."""
-    empty_sequence = PulseSequence(name='seq_empty')
-    assert empty_sequence.ensemble_list == []
-
-    as_dict = PulseObjects(loaded_asset=empty_sequence).to_dict()
-    assert as_dict['sequence'], "an empty-but-real sequence must still read as truthy"
-    assert as_dict['sequence']['ensemble_list'] == []
-
-    restored = PulseObjects.from_dict(as_dict)
-    assert isinstance(restored.loaded_asset, PulseSequence)
-    assert restored.loaded_ensemble is None
-
-
-def test_pulse_objects_refuses_to_guess_the_loaded_asset_when_ambiguous():
-    """With an empty 'sequence' and several ensembles, the loaded asset is left unset."""
-    ens_a = PulseBlockEnsemble(name='ens_a', block_list=[('blk_1', 0)])
-    ens_b = PulseBlockEnsemble(name='ens_b', block_list=[('blk_1', 0)])
-
-    restored = PulseObjects.from_dict({
-        'sequence': {},
-        'ensembles': {'ens_a': ens_a.get_dict_representation(),
-                      'ens_b': ens_b.get_dict_representation()},
-        'blocks': {},
-    })
-    assert restored.loaded_asset is None
-    assert set(restored.ensembles) == {'ens_a', 'ens_b'}
-
-
-def test_pulse_objects_reads_the_post_split_key_names():
-    """from_dict() reads the older 'loaded_sequence'/'loaded_ensemble' keys."""
-    blk = PulseBlock(name='blk_1', element_list=[PulseBlockElement(init_length_s=1e-6)])
-    ens_a = PulseBlockEnsemble(name='ens_a', block_list=[('blk_1', 0)])
-    sequence = PulseSequence(name='seq_main', ensemble_list=[{'ensemble': 'ens_a'}])
-
-    split_sequence = {
-        'blocks': {'blk_1': blk.get_dict_representation()},
-        'ensembles': {'ens_a': ens_a.get_dict_representation()},
-        'loaded_sequence': dict({'type': 'PulseSequence'}, **sequence.get_dict_representation()),
-    }
-    restored = PulseObjects.from_dict(split_sequence)
-    assert isinstance(restored.loaded_asset, PulseSequence)
-    assert set(restored.ensembles) == {'ens_a'}
-
-    split_ensemble = {
-        'blocks': {'blk_1': blk.get_dict_representation()},
-        'loaded_ensemble': dict({'type': 'PulseBlockEnsemble'},
-                                **ens_a.get_dict_representation()),
-    }
-    restored = PulseObjects.from_dict(split_ensemble)
-    assert isinstance(restored.loaded_asset, PulseBlockEnsemble)
-    assert restored.loaded_sequence is None
-
-
-def test_pulse_objects_elements_property_reflects_blocks_live():
-    blk_1 = PulseBlock(name='blk_1', element_list=[PulseBlockElement(init_length_s=1e-6)])
-    objects = PulseObjects(blocks={'blk_1': blk_1})
-
-    assert len(objects.elements) == 1
-
-    # elements is computed from the blocks, so changes show up immediately.
-    blk_1.element_list.append(PulseBlockElement(init_length_s=2e-6))
-    assert len(objects.elements) == 2
-
-
-def test_pulse_objects_reads_pre_split_sequence_key():
-    """from_dict() reads the oldest layout: one 'sequence' key with a 'type' tag."""
-    blk = PulseBlock(name='blk_1', element_list=[PulseBlockElement(init_length_s=1e-6)])
-    ensemble = PulseBlockEnsemble(name='ens_a', block_list=[('blk_1', 0)])
-    sequence = PulseSequence(name='seq_main', ensemble_list=[{'ensemble': 'ens_a'}])
-
-    legacy_ensemble = {
-        'blocks': {'blk_1': blk.get_dict_representation()},
-        'ensembles': {},
-        'sequence': dict({'type': 'PulseBlockEnsemble'}, **ensemble.get_dict_representation()),
-    }
-    restored = PulseObjects.from_dict(legacy_ensemble)
-    assert isinstance(restored.loaded_asset, PulseBlockEnsemble)
-    assert restored.loaded_ensemble is restored.loaded_asset
-    assert restored.loaded_sequence is None
-
-    legacy_sequence = {
-        'blocks': {'blk_1': blk.get_dict_representation()},
-        'ensembles': {'ens_a': ensemble.get_dict_representation()},
-        'sequence': dict({'type': 'PulseSequence'}, **sequence.get_dict_representation()),
-    }
-    restored = PulseObjects.from_dict(legacy_sequence)
-    assert isinstance(restored.loaded_asset, PulseSequence)
-    assert restored.loaded_sequence is restored.loaded_asset
-    assert restored.loaded_ensemble is None
-    assert set(restored.ensembles) == {'ens_a'}
-
-
-def test_pulse_objects_unpickles_pre_rename_snapshot():
-    """Old pickled snapshots that used `sequence` instead of `loaded_asset` still load."""
-    ensemble = PulseBlockEnsemble(name='ens_a', block_list=[('blk_1', 0)])
-    objects = PulseObjects()
-    restored_state = {'sequence': ensemble, 'ensembles': {}, 'blocks': {}}
-    objects.__setstate__(restored_state)
-
-    assert objects.loaded_asset is ensemble
-    assert objects.loaded_ensemble is ensemble
-    assert not hasattr(objects, 'sequence')
 
 
 def test_sampling_information_refuses_generation_parameters():
@@ -630,18 +289,17 @@ def test_analysis_results_carry_no_generation_parameters():
 
 
 def test_asset_from_dict_tolerates_trimmed_metadata_dict():
-    """Reading back to_metadata_dict() output gives a partial object instead of raising."""
+    """Reading back a to_metadata_dict() entry gives a partial object instead of raising."""
     blk = PulseBlock(name='blk_1', element_list=[PulseBlockElement(init_length_s=1e-6)])
     ensemble = PulseBlockEnsemble(name='ens_a', block_list=[('blk_1', 0)])
     ensemble.generation_method_parameters = GenerationMethodParameters({'xy8_order': 8})
     objects = PulseObjects(loaded_asset=ensemble, blocks={'blk_1': blk})
 
     trimmed = objects.to_metadata_dict(omit_generation_method_parameters=True)
-    restored = PulseObjects.from_dict(trimmed)
+    restored = PulseBlockEnsemble.ensemble_from_dict(trimmed['ensembles']['ens_a'])
 
-    assert isinstance(restored.loaded_asset, PulseBlockEnsemble)
-    assert restored.loaded_asset.name == 'ens_a'
-    assert restored.loaded_asset.generation_method_parameters == {}
+    assert restored.name == 'ens_a'
+    assert restored.generation_method_parameters == {}
 
     # Only the structural keys.
     minimal = PulseBlockEnsemble.ensemble_from_dict({'name': 'x', 'block_list': [('blk_1', 0)]})
@@ -842,7 +500,7 @@ def test_saved_header_round_trips_through_real_data_storage(tmp_path):
     assert set(objs) == {'sequence', 'ensembles', 'blocks'}
     assert not objs['sequence']
     assert set(objs['ensembles']) == {'rabi'}
-    assert isinstance(PulseObjects.from_dict(objs).loaded_asset, PulseBlockEnsemble)
+    assert PulseBlockEnsemble.ensemble_from_dict(objs['ensembles']['rabi']).name == 'rabi'
     # The duplicate is dropped, but the name is kept.
     assert 'loaded asset type' not in restored
     assert restored['loaded asset name'] == 'rabi'
@@ -877,7 +535,7 @@ def test_saved_header_uses_the_same_keys_for_a_sequence(tmp_path):
     assert set(objs) == {'sequence', 'ensembles', 'blocks'}
     assert objs['sequence']['name'] == 'seq_main'
     assert set(objs['ensembles']) == {'ens_a', 'ens_b'}
-    assert isinstance(PulseObjects.from_dict(objs).loaded_asset, PulseSequence)
+    assert PulseSequence.sequence_from_dict(objs['sequence']).name == 'seq_main'
     assert 'loaded asset type' not in restored
     assert restored['loaded asset name'] == 'seq_main'
 

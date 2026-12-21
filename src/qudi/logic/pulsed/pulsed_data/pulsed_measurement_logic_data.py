@@ -22,7 +22,6 @@ from dataclasses import dataclass, replace, field, fields, asdict
 from enum import Enum
 from typing import ClassVar, Optional
 import math
-import time
 import numpy as np
 
 
@@ -168,64 +167,6 @@ class PulsedMeasurementData:
     elapsed_time: float =0.0
     elapsed_sweeps: int=0
 
-    def copy(self):
-        return type(self)(
-            raw_data=self.raw_data.copy(),
-            laser_data=self.laser_data.copy(),
-            signal_data=self.signal_data.copy(),
-            signal_alt_data=self.signal_alt_data.copy(),
-            measurement_error=self.measurement_error.copy(),
-            elapsed_time=float(self.elapsed_time),
-            elapsed_sweeps=int(self.elapsed_sweeps),
-        )
-
-    def to_dict(self):
-        return {
-            'raw_data': self.raw_data.copy(),
-            'laser_data': self.laser_data.copy(),
-            'signal_data': self.signal_data.copy(),
-            'signal_alt_data': self.signal_alt_data.copy(),
-            'measurement_error': self.measurement_error.copy(),
-            'elapsed_time': self.elapsed_time,
-            'elapsed_sweeps': self.elapsed_sweeps,
-        }
-
-    @classmethod
-    def from_dict(cls, data):
-        return cls(
-            raw_data=np.array(data['raw_data']),
-            laser_data=np.array(data['laser_data']),
-            signal_data=np.array(data['signal_data'], dtype=float),
-            signal_alt_data=np.array(data['signal_alt_data'], dtype=float),
-            measurement_error=np.array(data['measurement_error'], dtype=float),
-            elapsed_time=float(data['elapsed_time']),
-            elapsed_sweeps=int(data['elapsed_sweeps']),
-        )
-@dataclass
-class DataStashCache:
-    """Stashed raw data, keyed by tag."""
-    cache: dict = field(default_factory=dict)
-    active_tag: Optional[str] = None
-
-    def stash(self, tag: str, raw_data: np.ndarray, sweeps: int, time_elapsed: float):
-        self.cache[tag] = {
-            'data': raw_data.copy(),
-            'elapsed_sweeps': sweeps,
-            'elapsed_time': time_elapsed
-        }
-
-    def recall(self, tag: str):
-        if tag in self.cache:
-            self.active_tag = tag
-            return self.cache[tag]
-        self.active_tag = None
-        return None
-
-    def clear_active(self):
-        self.active_tag = None
-
-    def get_active(self):
-        return self.cache.get(self.active_tag, None)
 
 @dataclass
 class AlternativeSignalSettings:
@@ -254,46 +195,6 @@ class AlternativeSignalSettings:
             self.method = data.pop('method')
         self.parameters.update(data)
         return self
-
-@dataclass
-class ExecutionState:
-    """Running state and timing of the measurement loop."""
-
-    is_paused: bool = False
-    start_time: float = 0.0
-    time_of_pause: float = 0.0
-    elapsed_pause: float = 0.0
-
-    @property
-    def elapsed_time(self) -> float:
-        return self.get_live_elapsed_time()
-
-    def start(self):
-        """Called when a new measurement begins."""
-        self.is_paused = False
-        self.start_time = time.time()
-        self.time_of_pause = 0.0
-        self.elapsed_pause = 0.0
-
-    def pause(self):
-        """Called when the user hits pause."""
-        if not self.is_paused:
-            self.is_paused = True
-            self.time_of_pause = time.time()
-
-    def unpause(self):
-        """Called when the user resumes."""
-        if self.is_paused:
-            self.is_paused = False
-            # Exclude the pause from the elapsed time
-            self.start_time += (time.time() - self.time_of_pause)
-
-    def get_live_elapsed_time(self) -> float:
-        """Elapsed measurement time, excluding pauses."""
-        if self.is_paused:
-            return self.time_of_pause - self.start_time
-        return time.time() - self.start_time
-
 
 @dataclass
 class MeasurementInformation:

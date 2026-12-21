@@ -20,256 +20,16 @@ You should have received a copy of the GNU Lesser General Public License along w
 If not, see <https://www.gnu.org/licenses/>.
 """
 from dataclasses import dataclass, replace, field, fields
-from enum import Enum
-from logging import getLogger
-from typing import ClassVar, Optional, get_type_hints
+from typing import ClassVar, Optional
 import numpy as np
 
 from qudi.logic.pulsed.sampling_functions import PulseEnvelope, PulseEnvelopeType
-from qudi.util.benchmark import BenchmarkTool
 
-# Importing the extensions module defines the lab's BaseGenerationParameters subclasses, which are
-# merged into GenerationParameters below. The ValueError for a mutable field default is raised
-# during this import, so a hint is added here.
-try:
-    from qudi.logic.pulsed.pulsed_data.generation_parameter_extensions import (
-        BaseGenerationParameters,
-        as_bool as _as_bool,
-    )
-    import qudi.logic.pulsed.pulsed_data.generation_parameter_extensions as _generation_parameter_extensions  # noqa: F401
-except ValueError as err:
-    if 'mutable default' not in str(err):
-        raise
-    raise ValueError(
-        f'{err}\n\n'
-        'A generation parameter declared in generation_parameter_extensions.py has a mutable '
-        'default. One default object would be shared by every instance of the class, so Python '
-        'refuses the declaration. Give that field a factory instead:\n'
-        '    envelope: PulseEnvelope = field(\n'
-        '        default_factory=lambda: PulseEnvelope(PulseEnvelopeType.rectangle)\n'
-        '    )\n'
-        'PulseEnvelope needs this despite being a supported parameter type - it is a plain '
-        '@dataclass holding a parameters dict, so it counts as mutable. The same applies to a '
-        'dict, a list, a numpy array, or an instance of any class defining __eq__.'
-    ) from err
-
-_logger = getLogger(__name__)
-
-#: Field types the Predefined Methods tab can build a widget for.
-_GUI_RENDERABLE_TYPES = (str, int, float, bool, Enum, PulseEnvelope)
-
-
-@dataclass(frozen=True)
-class CoreGenerationParameters(BaseGenerationParameters):
-    """Built-in generation parameters: channels and common timings used by predefined methods.
-
-    Merged with the lab extensions into `GenerationParameters`, which is the class to use.
-    """
-
-    laser_channel: str = 'd_ch1'
-    sync_channel: str = ''
-    gate_channel: str = ''
-    microwave_channel: str = 'a_ch1'
-    microwave_frequency: float = 2.87e9
-    microwave_amplitude: float = 0.0
-    rabi_period: float = 100e-9
-    laser_length: float = 3e-6
-    laser_delay: float = 500e-9
-    wait_time: float = 1e-6
-    analog_trigger_voltage: float = 0.0
-    optimal_control_assets_path: str = 'C:\\Software\\qudi_data\\optimal_control_assets'
-    pulse_envelope: PulseEnvelope = field(
-        default_factory=lambda: PulseEnvelope(PulseEnvelopeType.rectangle)
-    )
-    pulse_envelope_order: int = 1
-
-    @staticmethod
-    def _as_pulse_envelope(value):
-        return value if isinstance(value, PulseEnvelope) else PulseEnvelope.from_dict(value)
-
-    @classmethod
-    def _coerce_fields(cls, data, current=None):
-        """Explicit conversions for the built-in parameters."""
-        pick = cls._pick
-        return {
-            'laser_channel': str(pick(data, current, 'laser_channel', 'd_ch1')),
-            'sync_channel': str(pick(data, current, 'sync_channel', '')),
-            'gate_channel': str(pick(data, current, 'gate_channel', '')),
-            'microwave_channel': str(pick(data, current, 'microwave_channel', 'a_ch1')),
-            'microwave_frequency': float(pick(data, current, 'microwave_frequency', 2.87e9)),
-            'microwave_amplitude': float(pick(data, current, 'microwave_amplitude', 0.0)),
-            'rabi_period': float(pick(data, current, 'rabi_period', 100e-9)),
-            'laser_length': float(pick(data, current, 'laser_length', 3e-6)),
-            'laser_delay': float(pick(data, current, 'laser_delay', 500e-9)),
-            'wait_time': float(pick(data, current, 'wait_time', 1e-6)),
-            'analog_trigger_voltage': float(pick(data, current, 'analog_trigger_voltage', 0.0)),
-            'optimal_control_assets_path': str(
-                pick(data, current, 'optimal_control_assets_path',
-                     'C:\\Software\\qudi_data\\optimal_control_assets')
-            ),
-            'pulse_envelope': cls._as_pulse_envelope(
-                pick(data, current, 'pulse_envelope', PulseEnvelope(PulseEnvelopeType.rectangle))
-            ),
-            'pulse_envelope_order': int(pick(data, current, 'pulse_envelope_order', 1)),
-        }
-
-
-def _generation_parameters_to_dict(self):
-    """Flat dict of all parameters, built-in ones first.
-
-    The GUI lays out its widgets in this order.
-    """
-    result = {}
-    for contributor in self._CONTRIBUTORS:
-        defaults = contributor()
-        for name in contributor._own_field_names():
-            # Older pickled instances may lack newer fields
-            result[name] = getattr(self, name, getattr(defaults, name))
-    return result
-
-
-def _generation_parameters_from_dict(cls, data):
-    """Build from a dict. Missing keys use their defaults, unknown keys are ignored."""
-    kwargs = {}
-    for contributor in cls._CONTRIBUTORS:
-        kwargs.update(contributor._coerce_fields(data, None))
-    return cls(**kwargs)
-
-
-def _generation_parameters_update_from_dict(self, data):
-    """Return a copy with the values in `data` applied."""
-    kwargs = {}
-    for contributor in self._CONTRIBUTORS:
-        kwargs.update(contributor._coerce_fields(data, self))
-    return type(self)(**kwargs)
-
-
-def _check_is_dataclass(contributor):
-    """Raise a TypeError if `contributor` is missing the @dataclass decorator.
-
-    is_dataclass() can't be used, as it is also True for undecorated subclasses.
-    """
-    if '__dataclass_fields__' not in contributor.__dict__:
-        raise TypeError(
-            f'{contributor.__name__} is missing the @dataclass(frozen=True) decorator. Without it '
-            f'its annotations never become fields, so it would contribute nothing to '
-            f'GenerationParameters and its parameters would silently not exist.'
-        )
-
-
-def _warn_about_unrenderable_types(contributor):
-    """Warn about fields the Predefined Methods tab can't build a widget for."""
-    try:
-        hints = get_type_hints(contributor)
-    except (NameError, TypeError):
-        return
-    for name in contributor._own_field_names():
-        declared_type = hints.get(name)
-        if isinstance(declared_type, type) and not issubclass(declared_type, _GUI_RENDERABLE_TYPES):
-            _logger.warning(
-                'Generation parameter "%s" declared by %s has type %s, which the Predefined '
-                'Methods tab cannot build a widget for - it will be usable from scripts but will '
-                'not appear in the GUI. Supported types are str, int, float, bool, Enum and '
-                'PulseEnvelope.',
-                name, contributor.__name__, declared_type.__name__
-            )
-
-
-def _build_generation_parameters(extensions=None):
-    """Merge CoreGenerationParameters and the extensions into one frozen dataclass.
-
-    Called on import and again by rebuild_generation_parameters() on activation, once the
-    predefined generator modules are loaded. The result must be bound to the module-level name
-    `GenerationParameters` so pickle can find it.
-
-    Parameters
-    ----------
-    extensions : iterable of BaseGenerationParameters subclasses, optional
-        Contributors to merge. Defaults to all declared subclasses.
-    """
-    if extensions is None:
-        extensions = [
-            cls for cls in BaseGenerationParameters.__subclasses__() if cls is not CoreGenerationParameters
-        ]
-    # Sorted, so the result does not depend on import order
-    extensions = sorted(extensions, key=lambda cls: cls.__name__)
-    contributors = (CoreGenerationParameters, *extensions)
-
-    seen = {}
-    for contributor in contributors:
-        _check_is_dataclass(contributor)
-        _warn_about_unrenderable_types(contributor)
-        own_names = contributor._own_field_names()
-        if not own_names:
-            raise TypeError(
-                f'{contributor.__name__} contributes no generation parameters. Every contributor '
-                f'must declare at least one field, so either it declares none or _own_field_names() '
-                f'failed to see them.'
-            )
-        for name in own_names:
-            if name in seen:
-                raise TypeError(
-                    f'Duplicate generation parameter "{name}" declared by both '
-                    f'{seen[name].__name__} and {contributor.__name__}. Rename one of them - '
-                    f'generation parameter names must be unique across all contributors.'
-                )
-            seen[name] = contributor
-
-    merged = dataclass(frozen=True)(type('GenerationParameters', contributors, {}))
-    merged._CONTRIBUTORS = contributors
-    merged.to_dict = _generation_parameters_to_dict
-    merged.from_dict = classmethod(_generation_parameters_from_dict)
-    merged.update_from_dict = _generation_parameters_update_from_dict
-    merged.__doc__ = """Global parameters used by the predefined generate methods.
-
-    Combines CoreGenerationParameters with the classes declared in
-    generation_parameter_extensions.py.
-    """
-    return merged
-
-
-GenerationParameters = _build_generation_parameters()
-
-#: Extensions from generation_parameter_extensions.py, without CoreGenerationParameters.
-_DECLARED_EXTENSIONS = tuple(GenerationParameters._CONTRIBUTORS[1:])
-
-
-def generation_parameters_class():
-    """Return the current GenerationParameters class.
-
-    Use this instead of importing GenerationParameters directly, since the class is replaced by
-    rebuild_generation_parameters().
-    """
-    return GenerationParameters
-
-
-def rebuild_generation_parameters(extensions):
-    """Rebuild GenerationParameters from the declared extensions plus `extensions`.
-
-    Adds the contributors declared by predefined generator classes. If the merge fails, the
-    error is logged and the current class is kept.
-
-    Parameters
-    ----------
-    extensions : iterable of BaseGenerationParameters subclasses
-
-    Returns
-    -------
-    type
-        The GenerationParameters class now in effect.
-    """
-    global GenerationParameters, _DEFAULT_GENERATION_PARAMETERS
-    merged = list(_DECLARED_EXTENSIONS)
-    merged.extend(cls for cls in extensions if cls not in merged)
-    try:
-        rebuilt = _build_generation_parameters(merged)
-    except TypeError:
-        _logger.exception('Cannot merge the declared generation parameter contributors. Keeping '
-                          'the current generation parameters:')
-        return GenerationParameters
-    GenerationParameters = rebuilt
-    _DEFAULT_GENERATION_PARAMETERS = rebuilt()
-    return rebuilt
+def _as_bool(value):
+    """Convert a value to bool, treating only '1', 'true', 'yes' and 'on' as True for strings."""
+    if isinstance(value, str):
+        return value.strip().lower() in ('1', 'true', 'yes', 'on')
+    return bool(value)
 
 
 @dataclass(frozen=True)
@@ -477,79 +237,6 @@ class AssetInfo:
         return cls(length_s=float(length_s), length_bins=int(length_bins), number_of_lasers=int(number_of_lasers))
 
 
-@dataclass
-class SequenceSamplingState:
-    """Temporary state while sampling a PulseSequence. Not saved."""
-
-    in_progress: bool = False
-    offset_bin: int = 0
-    written_waveforms: set = field(default_factory=set)
-    generated_ensembles: dict = field(default_factory=dict)
-    step_results: list = field(default_factory=list)
-
-    def start(self):
-        """Called when a new PulseSequence sampling run begins."""
-        self.in_progress = True
-        self.offset_bin = 0
-        self.written_waveforms = set()
-        self.generated_ensembles = dict()
-        self.step_results = list()
-
-    def finish(self):
-        """Called when the PulseSequence sampling run ends."""
-        self.in_progress = False
-
-    def record_ensemble(self, name_tag, ensemble_info, waveforms):
-        """Store the sampling result for one sequence step's PulseBlockEnsemble."""
-        ensemble_info = dict(ensemble_info)
-        ensemble_info['waveforms'] = waveforms
-        self.generated_ensembles[name_tag] = ensemble_info
-        self.written_waveforms.update(waveforms)
-
-    def record_step(self, name_tag, seq_step):
-        """Append the waveform names produced for one PulseSequence step."""
-        waveforms = tuple(self.generated_ensembles[name_tag]['waveforms'])
-        self.step_results.append((waveforms, seq_step))
-
-
-@dataclass
-class PulserBenchmarks:
-    """Write and load benchmarks used to estimate the pulser upload speed."""
-
-    write: BenchmarkTool = field(default_factory=BenchmarkTool)
-    load: BenchmarkTool = field(default_factory=BenchmarkTool)
-
-    def reset(self):
-        self.write.reset()
-        self.load.reset()
-
-    def estimate_combined_speed(self):
-        """Combined write and load speed in Sa/s, or NaN if there is not enough data."""
-        if not (self.write.sanity or self.load.sanity):
-            return np.nan
-        speed_combined = 1 / (
-            1 / self.write.estimate_speed(check_sanity=False) + 1 / self.load.estimate_speed(check_sanity=False)
-        )
-        return speed_combined if speed_combined >= 0 else np.nan
-
-    def has_valid_estimate(self, ignore=False):
-        """True if a valid speed estimate is available or `ignore` is set."""
-        if ignore:
-            return True
-        return not np.isnan(self.estimate_combined_speed())
-
-    def to_dict(self):
-        return {'write': self.write.save(), 'load': self.load.save()}
-
-    @classmethod
-    def from_dict(cls, data):
-        write = BenchmarkTool()
-        write.load_from_dict(saved_dict=data['write'])
-        load = BenchmarkTool()
-        load.load_from_dict(saved_dict=data['load'])
-        return cls(write=write, load=load)
-
-
 @dataclass(frozen=True)
 class EnsembleAnalysisResult:
     """Result of SequenceGeneratorLogic.analyze_block_ensemble()."""
@@ -709,42 +396,28 @@ class SamplingInformation:
         return cls(**init_kwargs, _legacy_data=legacy_kwargs)
 
 
-@dataclass(frozen=True)
-class LoadedAsset:
-    """Name and type of the asset loaded on the pulse generator.
-
-    asset_type is 'PulseBlockEnsemble', 'PulseSequence' or ''. Also supports tuple-style
-    unpacking and indexing.
-    """
-
-    name: str
-    asset_type: str
-
-    @property
-    def as_tuple(self):
-        return (self.name, self.asset_type)
-
-    def __iter__(self):
-        return iter(self.as_tuple)
-
-    def __len__(self):
-        return len(self.as_tuple)
-
-    def __getitem__(self, index):
-        return self.as_tuple[index]
-
-    def __bool__(self):
-        """True if both name and asset type are set."""
-        return bool(self.name) and bool(self.asset_type)
-
-    @classmethod
-    def empty(cls):
-        return cls(name='', asset_type='')
-
-
 # Defaults used by SequenceGeneratorSettings.from_dict() for missing keys and by
 # SequenceGeneratorLogic for new settings.
-_DEFAULT_GENERATION_PARAMETERS = GenerationParameters()
+def _default_generation_parameters():
+    """Default generation parameters, as on main. Returns a new dict on every call."""
+    return {
+        'laser_channel': 'd_ch1',
+        'sync_channel': '',
+        'gate_channel': '',
+        'microwave_channel': 'a_ch1',
+        'microwave_frequency': 2.87e9,
+        'microwave_amplitude': 0.0,
+        'rabi_period': 100e-9,
+        'laser_length': 3e-6,
+        'laser_delay': 500e-9,
+        'wait_time': 1e-6,
+        'analog_trigger_voltage': 0.0,
+        'optimal_control_assets_path': 'C:\\Software\\qudi_data\\optimal_control_assets',
+        'pulse_envelope': PulseEnvelope(PulseEnvelopeType.rectangle),
+        'pulse_envelope_order': 1,
+    }
+
+
 _DEFAULT_PULSE_GENERATOR_SETTINGS = PulseGeneratorSettings(
     activation_config=ActivationConfig(name='', channels=set()),
     sample_rate=0.0,
@@ -761,24 +434,24 @@ class SequenceGeneratorSettings:
     """Settings saved by SequenceGeneratorLogic: generation parameters and pulse generator
     settings."""
 
-    generation_parameters: GenerationParameters
+    generation_parameters: dict
     pulse_generator_settings: PulseGeneratorSettings
 
     def to_dict(self):
         return {
-            'generation_parameters': self.generation_parameters.to_dict(),
+            'generation_parameters': dict(self.generation_parameters),
             'pulse_generator_settings': self.pulse_generator_settings.to_dict(),
         }
 
     @classmethod
     def from_dict(cls, data):
         """Missing keys fall back to their defaults."""
+        saved = data.get('generation_parameters')
         return cls(
-            generation_parameters=(
-                generation_parameters_class().from_dict(data['generation_parameters'])
-                if 'generation_parameters' in data
-                else _DEFAULT_GENERATION_PARAMETERS
-            ),
+            generation_parameters={
+                **_default_generation_parameters(),
+                **(saved if isinstance(saved, dict) else {}),
+            },
             pulse_generator_settings=(
                 PulseGeneratorSettings.from_dict(data['pulse_generator_settings'])
                 if 'pulse_generator_settings' in data
@@ -787,11 +460,7 @@ class SequenceGeneratorSettings:
         )
 
     #: StatusVar names of the old status file format, used to detect it.
-    LEGACY_STATUS_VAR_KEYS = frozenset({
-        '_generation_parameters',
-        '_benchmark_write_state',
-        '_benchmark_load_state',
-    })
+    LEGACY_STATUS_VAR_KEYS = frozenset({'_generation_parameters'})
 
     @classmethod
     def from_legacy_dict(cls, raw):
@@ -802,23 +471,17 @@ class SequenceGeneratorSettings:
         """
         generation_parameters = raw.get('_generation_parameters')
         return cls(
-            generation_parameters=(
-                generation_parameters_class().from_dict(generation_parameters)
-                if isinstance(generation_parameters, dict)
-                else _DEFAULT_GENERATION_PARAMETERS
-            ),
+            generation_parameters={
+                **_default_generation_parameters(),
+                **(generation_parameters if isinstance(generation_parameters, dict) else {}),
+            },
             pulse_generator_settings=_DEFAULT_PULSE_GENERATOR_SETTINGS,
         )
 
     def update_from_dict(self, data):
         generation_parameters = self.generation_parameters
         if 'generation_parameters' in data:
-            value = data['generation_parameters']
-            generation_parameters = (
-                value
-                if isinstance(value, generation_parameters_class())
-                else self.generation_parameters.update_from_dict(value)
-            )
+            generation_parameters = {**self.generation_parameters, **data['generation_parameters']}
 
         pulse_generator_settings = self.pulse_generator_settings
         if 'pulse_generator_settings' in data:

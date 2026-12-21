@@ -19,7 +19,6 @@ You should have received a copy of the GNU Lesser General Public License along w
 If not, see <https://www.gnu.org/licenses/>.
 """
 import os.path
-import pickle
 import shutil
 
 from PySide6 import QtCore
@@ -40,8 +39,6 @@ from qudi.util.datastorage import (
     TextDataStorage,
     CsvDataStorage,
     NpyDataStorage,
-    create_dir_for_file,
-    get_timestamp_filename,
 )
 from qudi.util.paths import get_module_app_data_path
 from qudi.util.yaml import yaml_load
@@ -59,8 +56,6 @@ from qudi.interface.microwave_interface import MicrowaveInterface
 from qudi.logic.pulsed.pulsed_data.pulsed_measurement_logic_data import (
     AlternativeSignalSettings,
     AnalysisParameters,
-    DataStashCache,
-    ExecutionState,
     ExtractionParameters,
     GenerationMethodParameters,
     MeasurementInformation,
@@ -76,7 +71,7 @@ from qudi.logic.pulsed.pulsed_data.pulsed_measurement_logic_data import (
 )
 from qudi.logic.pulsed.pulsed_data.sequence_generator_logic_data import SamplingInformation
 from qudi.logic.pulsed.pulsed_data.pulsed_measurement import (
-    FitResults, PulsedMeasurement, PulsedMetadata, PulseObjects, Settings
+    PulsedMeasurement, PulsedMetadata, PulseObjects, Settings
 )
 from qudi.logic.pulsed.pulsed_data.settings_coercion import (
     SettingsTypeError,
@@ -269,7 +264,7 @@ class PulsedMeasurementLogic(LogicBase):
 
         # timer for measurement
         self.__analysis_timer = None
-        self.__execution_state = ExecutionState()
+        self.__start_time = 0
         # last message reported via sigAnalysisProblem - lets _report_analysis_problem() dedup
         # repeated identical failures instead of logging/emitting on every single tick.
         self.__last_analysis_problem = None
@@ -277,7 +272,12 @@ class PulsedMeasurementLogic(LogicBase):
         # threading
         self._threadlock = Mutex()
 
-        self._data_stash=DataStashCache()  # manages the memory for stashed/recalled raw data
+        self._saved_raw_data = dict()  # temporary saved raw data
+        self._recalled_raw_data_tag = None  # the currently recalled raw data dict key
+
+        # Paused measurement flag
+        self.__is_paused = False
+        self._time_of_pause = None
 
         # for fit:
         self.fit_config_model = None  # Model for custom fit configurations
@@ -287,8 +287,6 @@ class PulsedMeasurementLogic(LogicBase):
         # Holding area for a newly loaded asset/closure that hasn't been committed as the
         # actively-measured one yet
         self._pending_loaded_asset = None
-        self._pending_ensembles = {}
-        self._pending_blocks = {}
 
     @property
     def _settings(self):
@@ -363,69 +361,10 @@ class PulsedMeasurementLogic(LogicBase):
         self._pending_loaded_asset = asset
         return
 
-    def refresh_generator_settings(self, generator_settings):
-        """Keep self._pulsed_measurement.metadata.settings.generator_settings fresh without a
-        Connector to SequenceGeneratorLogic."""
-        self._pulsed_measurement.metadata.settings = replace(
-            self._pulsed_measurement.metadata.settings, generator_settings=generator_settings
-        )
-
-    def refresh_loaded_asset_closure(self, ensembles, blocks):
-        """Stores the resolved closure as pending, same as the loaded_asset setter - not applied
-        until _commit_pending_asset() runs at Play, so the sequence and its ensembles/blocks
-        always commit together, never independently."""
-        self._pending_ensembles = dict(ensembles) if ensembles else {}
-        self._pending_blocks = dict(blocks) if blocks else {}
-
     def _commit_pending_asset(self):
-        """Promote whatever's pending (from the last loaded_asset/refresh_loaded_asset_closure()
-        call) to the actively-measured asset """
+        """Promote the pending asset (from the last loaded_asset assignment) to the
+        actively-measured asset."""
         self._loaded_asset = self._pending_loaded_asset
-        self._pulsed_measurement.metadata.objects.ensembles = self._pending_ensembles
-        self._pulsed_measurement.metadata.objects.blocks = self._pending_blocks
-
-    def get_pulsed_measurement(self, generator_settings=None, ensembles=None, blocks=None):
-        """Build a PulsedMeasurement snapshot bundling this module's settings/data/loaded asset
-        with the caller-supplied SequenceGeneratorSettings and resolved ensemble/block closure.
-
-        Returns independent copies (not live references), so the snapshot is frozen in time.
-
-        Parameters
-        ----------
-        generator_settings : SequenceGeneratorSettings
-            Optional, the sequence generator settings in effect for this measurement.
-        ensembles : dict
-            Optional, {name: PulseBlockEnsemble} already resolved and copied by the caller (see
-            SequenceGeneratorLogic.resolve_asset_closure()).
-        blocks : dict
-            Optional, {name: PulseBlock}, same caveat as `ensembles`.
-
-        Returns
-        -------
-        PulsedMeasurement
-            Snapshot of this module's current settings/data/loaded asset, plus the given
-            generator_settings/ensembles/blocks.
-        """
-        current = self._pulsed_measurement
-        return PulsedMeasurement(
-            metadata=PulsedMetadata(
-                settings=Settings(
-                    measurement_settings=current.metadata.settings.measurement_settings,
-                    generator_settings=generator_settings,
-                ),
-                objects=PulseObjects(
-                    loaded_asset=(
-                        current.metadata.objects.loaded_asset.copy()
-                        if current.metadata.objects.loaded_asset is not None
-                        else None
-                    ),
-                    ensembles=dict(ensembles) if ensembles else {},
-                    blocks=dict(blocks) if blocks else {},
-                ),
-                fit_results=FitResults(*current.metadata.fit_results),
-            ),
-            data=current.data.copy(),
-        )
 
     def _migrate_legacy_settings_if_needed(self):
         """One-time upgrade path for a status file saved by either the pre-refactor version of
@@ -528,6 +467,9 @@ class PulsedMeasurementLogic(LogicBase):
             self.set_microwave_settings(self._settings.microwave_settings.to_dict())
         # initialize arrays for the measurement data
         self._initialize_data_arrays()
+
+        # recalled saved raw data dict key
+        self._recalled_raw_data_tag = None
 
         # Connect internal signals
         self.sigStartTimer.connect(self.__analysis_timer.start, QtCore.Qt.ConnectionType.QueuedConnection)
@@ -1246,9 +1188,12 @@ class PulsedMeasurementLogic(LogicBase):
                 self._initialize_data_arrays()
 
                 # recall stashed raw data
-                if self._data_stash.recall(stashed_raw_data_tag) is not None:
-                     self.log.info('Starting pulsed measurement with stashed raw data "{0}".'
-                                     ''.format(stashed_raw_data_tag))
+                if stashed_raw_data_tag in self._saved_raw_data:
+                    self._recalled_raw_data_tag = stashed_raw_data_tag
+                    self.log.info('Starting pulsed measurement with stashed raw data "{0}".'
+                                  ''.format(stashed_raw_data_tag))
+                else:
+                    self._recalled_raw_data_tag = None
 
                 # start microwave source
                 if self._settings.microwave_settings.use_ext_microwave:
@@ -1258,15 +1203,17 @@ class PulsedMeasurementLogic(LogicBase):
                 # start pulse generator
                 self.pulse_generator_on()
 
-                # start the time and set the paused state to false
-                self.__execution_state.start()
-
                 # initialize analysis_timer
                 self.sigTimerUpdated.emit(self.measurement_data.elapsed_time,
                                           self.measurement_data.elapsed_sweeps,
                                           self._timer_interval_s)
 
+                # Set starting time and start timer (if present)
+                self.__start_time = time.time()
                 self.sigStartTimer.emit()
+
+                # Set measurement paused flag
+                self.__is_paused = False
             else:
                 self.log.warning('Unable to start pulsed measurement. Measurement already running.')
         return
@@ -1296,12 +1243,14 @@ class PulsedMeasurementLogic(LogicBase):
 
                 # stash raw data if requested
                 if stash_raw_data_tag:
-                          self._data_stash.stash(stash_raw_data_tag, self.measurement_data.raw_data,
-                                                 self.measurement_data.elapsed_sweeps, self.measurement_data.elapsed_time)
-                self._data_stash.clear_active()
+                    self._saved_raw_data[stash_raw_data_tag] = (
+                        self.measurement_data.raw_data.copy(),
+                        {'elapsed_sweeps': self.measurement_data.elapsed_sweeps,
+                         'elapsed_time': self.measurement_data.elapsed_time})
+                self._recalled_raw_data_tag = None
 
                 # Set measurement paused flag
-                self.__execution_state.is_paused = False
+                self.__is_paused = False
 
                 self.module_state.unlock()
                 self.sigMeasurementStatusUpdated.emit(False, False)
@@ -1338,7 +1287,8 @@ class PulsedMeasurementLogic(LogicBase):
                     self.microwave_off()
 
                 # Set measurement paused flag
-                self.__execution_state.pause()
+                self.__is_paused = True
+                self._time_of_pause = time.time()
 
                 self.sigMeasurementStatusUpdated.emit(True, True)
             else:
@@ -1363,7 +1313,8 @@ class PulsedMeasurementLogic(LogicBase):
                     self.sigStartTimer.emit()
 
                 # Set measurement paused flag
-                self.__execution_state.unpause()
+                self.__is_paused = False
+                self.__start_time += time.time() - self._time_of_pause
 
                 self.sigMeasurementStatusUpdated.emit(True, False)
             else:
@@ -1387,7 +1338,7 @@ class PulsedMeasurementLogic(LogicBase):
             self._apply_timer_interval(interval)
             if self._timer_interval_s > 0:
                 self.__analysis_timer.setInterval(int(1000. * self._timer_interval_s))
-                if self.module_state() == 'locked' and not self.__execution_state.is_paused:
+                if self.module_state() == 'locked' and not self.__is_paused:
                     self.sigStartTimer.emit()
             else:
                 self.sigStopTimer.emit()
@@ -1665,20 +1616,21 @@ class PulsedMeasurementLogic(LogicBase):
         if isinstance(info_dict, dict) and info_dict.get('elapsed_time') is not None:
             elapsed_time = info_dict['elapsed_time']
         else:
-            elapsed_time = self.__execution_state.get_live_elapsed_time()
+            elapsed_time = time.time() - self.__start_time
 
         # add old raw data from previous measurements if necessary
-        stashed_data = self._data_stash.get_active()
-        if stashed_data is not None:
-            elapsed_sweeps += stashed_data['elapsed_sweeps']
-            elapsed_time += stashed_data['elapsed_time']
+        if self._saved_raw_data.get(self._recalled_raw_data_tag) is not None:
+            # self.log.info('Found old saved raw data with tag "{0}".'
+            #               ''.format(self._recalled_raw_data_tag))
+            elapsed_sweeps += self._saved_raw_data[self._recalled_raw_data_tag][1]['elapsed_sweeps']
+            elapsed_time += self._saved_raw_data[self._recalled_raw_data_tag][1]['elapsed_time']
             if not fc_data.any():
                 self.log.warning('Only zeros received from fast counter!\n'
                                  'Using recalled raw data only.')
-                fc_data = stashed_data['data']
-            elif stashed_data['data'].shape == fc_data.shape:
+                fc_data = self._saved_raw_data[self._recalled_raw_data_tag][0]
+            elif self._saved_raw_data[self._recalled_raw_data_tag][0].shape == fc_data.shape:
                 self.log.debug('Recalled raw data has the same shape as current data.')
-                fc_data = stashed_data['data'] + fc_data
+                fc_data = self._saved_raw_data[self._recalled_raw_data_tag][0] + fc_data
             else:
                 self.log.warning('Recalled raw data has not the same shape as current data.'
                                  '\nDid NOT add recalled raw data to current time trace.')
@@ -1754,8 +1706,7 @@ class PulsedMeasurementLogic(LogicBase):
                                    omit_generation_method_parameters=False):
         """Resolved closure of the currently loaded sequence/ensemble - name/type plus the
         loaded asset/ensembles/blocks/elements structure, embedded directly into every raw/laser/
-        signal .dat file's metadata rather than requiring a separate '.pulsedmeasurement'
-        snapshot file.
+        signal .dat file's metadata.
 
         'pulse objects' always carries the same three keys - 'sequence', 'ensembles', 'blocks' -
         whichever kind of asset is loaded, so evaluation code reads one fixed shape. The kind is
@@ -1815,7 +1766,7 @@ class PulsedMeasurementLogic(LogicBase):
     def _get_signal_metadata(self, generator_settings=None, ensembles=None, blocks=None):
         ms = self._settings.readout_settings
         generation_parameters = (
-            generator_settings.generation_parameters.to_dict() if generator_settings is not None else None
+            dict(generator_settings.generation_parameters) if generator_settings is not None else None
         )
         metadata = {'Approx. measurement time (s)': self.measurement_data.elapsed_time,
                 'Measurement sweeps'          : self.measurement_data.elapsed_sweeps,
@@ -1873,8 +1824,7 @@ class PulsedMeasurementLogic(LogicBase):
 
     def save_measurement_data(self, tag=None, notes=None, file_path=None, storage_cls=None,
                               with_error=True, save_laser_pulses=True, save_pulsed_measurement=True,
-                              save_figure=None, generator_settings=None, ensembles=None, blocks=None,
-                              save_measurement_snapshot=False):
+                              save_figure=None, generator_settings=None, ensembles=None, blocks=None):
         """ Prepare data to be saved and create a proper plot of the data
 
         Parameters
@@ -1902,9 +1852,6 @@ class PulsedMeasurementLogic(LogicBase):
             Optional, {name: PulseBlockEnsemble} already resolved and copied by the caller
         blocks : dict
             Optional, {name: PulseBlock}
-        save_measurement_snapshot : bool
-            Optional, additionally pickle the complete PulsedMeasurement snapshot (settings +
-            data + the loaded sequence/ensemble/ensembles/blocks
         """
         # Use default data storage type if none has been given explicitly
         if storage_cls is None:
@@ -1995,44 +1942,6 @@ class PulsedMeasurementLogic(LogicBase):
                 fig_path = save_path.rsplit('.', 1)[0]
                 data_storage.save_thumbnail(fig, file_path=fig_path)
 
-        ##########################################
-        # Save full PulsedMeasurement snapshot
-        ##########################################
-        if save_measurement_snapshot:
-            save_filename, nametag = self._get_patched_filename_nametag(file_name,
-                                                                        tag,
-                                                                        '_measurement_snapshot')
-            if save_filename is not None:
-                snapshot_filename = save_filename.rsplit('.', 1)[0] + '.pulsedmeasurement'
-            else:
-                snapshot_filename = get_timestamp_filename(timestamp, nametag) + '.pulsedmeasurement'
-            snapshot_path = os.path.join(data_storage.root_dir, snapshot_filename)
-            create_dir_for_file(snapshot_path)
-            with open(snapshot_path, 'wb') as snapshot_file:
-                pickle.dump(
-                    self.get_pulsed_measurement(
-                        generator_settings=generator_settings, ensembles=ensembles, blocks=blocks
-                    ),
-                    snapshot_file,
-                )
-
-    @staticmethod
-    def load_measurement_snapshot(file_path):
-        """Load a PulsedMeasurement snapshot previously saved via
-        save_measurement_data(save_measurement_snapshot=True).
-
-        Parameters
-        ----------
-        file_path : str
-            Full path to the '.pulsedmeasurement' file to load.
-
-        Returns
-        -------
-        PulsedMeasurement
-            The restored snapshot (settings + data + sequence).
-        """
-        with open(file_path, 'rb') as snapshot_file:
-            return pickle.load(snapshot_file)
 
     def _plot_pulsed_thumbnail(self, with_error=False):
 

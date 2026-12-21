@@ -34,6 +34,7 @@ import datetime
 import re
 
 from PySide6 import QtCore
+from qudi.util.benchmark import BenchmarkTool
 from qudi.core.statusvariable import StatusVar
 from qudi.core.connector import Connector
 from qudi.core.configoption import ConfigOption
@@ -54,8 +55,6 @@ from qudi.util.yaml_helpers import (
     sampling_information_constructor,
 )
 from qudi.logic.pulsed.pulsed_data.sequence_generator_logic_data import (
-    generation_parameters_class,
-    rebuild_generation_parameters,
     ActivationConfig,
     AnalogLevels,
     DigitalLevels,
@@ -65,16 +64,13 @@ from qudi.logic.pulsed.pulsed_data.sequence_generator_logic_data import (
     SequenceAnalysisResult,
     SamplingInformation,
     AssetInfo,
-    LoadedAsset,
-    SequenceSamplingState,
-    PulserBenchmarks,
     _DEFAULT_PULSE_GENERATOR_SETTINGS,
+    _default_generation_parameters,
 )
 from qudi.logic.pulsed.pulsed_data.pulsed_measurement_logic_data import GenerationMethodParameters, MeasurementInformation
 from qudi.logic.pulsed.pulsed_data.settings_coercion import (
     SettingsTypeError,
     as_settings_dict,
-    coerce_settings,
 )
 
 SafeRepresenter.add_multi_representer(PulseEnvelope, dataclass_representer)
@@ -91,11 +87,9 @@ def _dataclass_to_dict(obj, exclude=()):
 def _default_generator_settings():
     """Factory for the default SequenceGeneratorSettings, used both as the StatusVar default
     and as the fallback when restoring a malformed/legacy status value.
-
-    Uses generation_parameters_class(), since the class may be rebuilt after import.
     """
     return SequenceGeneratorSettings(
-        generation_parameters=generation_parameters_class()(),
+        generation_parameters=_default_generation_parameters(),
         pulse_generator_settings=_DEFAULT_PULSE_GENERATOR_SETTINGS,
     )
 
@@ -237,11 +231,10 @@ class SequenceGeneratorLogic(LogicBase):
         representer=lambda obj: obj.to_dict(),
     )
 
-    pulser_benchmarks = StatusVar(
-        default=None,
-        constructor=lambda value: PulserBenchmarks.from_dict(value) if isinstance(value, dict) else PulserBenchmarks(),
-        representer=lambda value: value.to_dict(),
-    )
+    _benchmark_write = BenchmarkTool()
+    _benchmark_write_state = StatusVar(representer=_benchmark_write.save, constructor=_benchmark_write.load_from_dict)
+    _benchmark_load = BenchmarkTool()
+    _benchmark_load_state = StatusVar(representer=_benchmark_load.save, constructor=_benchmark_load.load_from_dict)
 
     # The created pulse objects (PulseBlock, PulseBlockEnsemble, PulseSequence) are saved in
     # these dictionaries. The keys are the names.
@@ -281,10 +274,8 @@ class SequenceGeneratorLogic(LogicBase):
         self._saved_pulse_sequences = dict()
 
     def _migrate_legacy_settings_if_needed(self):
-        """One-time upgrade path for a status file saved by either the pre-refactor version of
-        this module, or a later format with pulser_benchmarks nested inside '_generator_settings'
-        instead of its own independent StatusVar.
-        """
+        """One-time upgrade path for a status file saved by the pre-refactor version of this
+        module."""
         file_path = get_module_app_data_path(self.__class__.__name__, self.module_base, self.module_name)
         try:
             raw_status = yaml_load(file_path, ignore_missing=True)
@@ -295,7 +286,7 @@ class SequenceGeneratorLogic(LogicBase):
         if '_generator_settings' not in raw_status and SequenceGeneratorSettings.LEGACY_STATUS_VAR_KEYS.intersection(raw_status):
             self.log.warning(
                 'Found generator settings saved by a pre-refactor version of this module '
-                '(individually-keyed generation parameters/benchmark StatusVars instead of the '
+                '(individually-keyed generation parameters instead of the '
                 'current consolidated format). Migrating them now instead of silently resetting to '
                 'defaults. The original file has been backed up to "{0}.legacy_backup".'.format(file_path)
             )
@@ -312,75 +303,6 @@ class SequenceGeneratorLogic(LogicBase):
                 self._generator_settings = SequenceGeneratorSettings.from_legacy_dict(raw_status)
             except Exception:
                 self.log.exception('Failed to migrate legacy generator settings - keeping defaults:')
-
-            self.pulser_benchmarks = PulserBenchmarks.from_dict({
-                'write': raw_status.get('_benchmark_write_state'),
-                'load': raw_status.get('_benchmark_load_state'),
-            })
-            return
-
-        nested = raw_status.get('_generator_settings')
-        if isinstance(nested, dict) and nested.get('pulser_benchmarks'):
-            self.pulser_benchmarks = PulserBenchmarks.from_dict(nested['pulser_benchmarks'])
-
-    def _merge_generator_declared_parameters(self):
-        """Fold the predefined generators' declared generation parameters into the schema.
-
-        Runs during activation because that is the first moment the generator classes exist: the
-        import-time merge in sequence_generator_logic_data.py only sees what
-        generation_parameter_extensions.py declares, not what comes in via
-        additional_predefined_methods_path.
-
-        Saved values for these fields are re-read from the status file, since the StatusVar restore
-        ran before they existed.
-        """
-        declared = self._pog.collect_generation_parameter_contributors()
-        if not declared:
-            return
-
-        previous_cls = generation_parameters_class()
-        merged_cls = rebuild_generation_parameters(declared)
-        if merged_cls is previous_cls:
-            # Either nothing new to add, or the merge was rejected and has already logged why.
-            return
-
-        values = self._generator_settings.generation_parameters.to_dict()
-        for key, value in self._saved_generation_parameters().items():
-            # Only the newly added fields: the live values above already went through the restore
-            # and any legacy migration, so they win over what is on disk.
-            if key not in values:
-                values[key] = value
-
-        self._generator_settings = replace(
-            self._generator_settings, generation_parameters=merged_cls.from_dict(values)
-        )
-        self.log.debug(
-            'Generation parameters declared by predefined generators: {0}.'.format(
-                ', '.join(name for cls in declared for name in cls._own_field_names())
-            )
-        )
-        self.sigSamplingSettingsUpdated.emit(self.generation_parameters)
-
-    def _saved_generation_parameters(self):
-        """The generation parameters as they sit in the status file, in either storage format.
-
-        Returns
-        -------
-        dict
-            Empty if the file is absent, unreadable or holds no generation parameters.
-        """
-        file_path = get_module_app_data_path(self.__class__.__name__, self.module_base, self.module_name)
-        try:
-            raw_status = yaml_load(file_path, ignore_missing=True)
-        except Exception:
-            self.log.exception('Failed to read status file while restoring generation parameters:')
-            return dict()
-
-        settings = raw_status.get('_generator_settings')
-        if isinstance(settings, dict) and isinstance(settings.get('generation_parameters'), dict):
-            return settings['generation_parameters']
-        legacy = raw_status.get('_generation_parameters')
-        return legacy if isinstance(legacy, dict) else dict()
 
     def on_activate(self):
         """Initialisation performed during activation of the module."""
@@ -419,8 +341,6 @@ class SequenceGeneratorLogic(LogicBase):
 
         # Get instance of PulseObjectGenerator which takes care of collecting all predefined methods
         self._pog = PulseObjectGenerator(sequencegeneratorlogic=self)
-        # Before activate_plugins(), so plugins see all parameters.
-        self._merge_generator_declared_parameters()
         self._pog.activate_plugins()
 
         self.__sequence_generation_in_progress = False
@@ -496,14 +416,13 @@ class SequenceGeneratorLogic(LogicBase):
 
     @property
     def generator_settings(self):
-        """The full SequenceGeneratorSettings object (generation_parameters,
-        pulse_generator_settings, pulser_benchmarks bundled together)."""
+        """The full SequenceGeneratorSettings object (generation_parameters and
+        pulse_generator_settings)."""
         return self._generator_settings
 
     def _update_pulse_generator_settings(self, **changes):
         """Replace one or more fields of the nested PulseGeneratorSettings, preserving the
-        identity of every other field of self._generator_settings (including the shared
-        pulser_benchmarks object)."""
+        identity of every other field of self._generator_settings."""
         self._generator_settings = replace(
             self._generator_settings,
             pulse_generator_settings=replace(
@@ -553,16 +472,16 @@ class SequenceGeneratorLogic(LogicBase):
             return_name = self._strip_ch_extension(name_list[0])
             for name in name_list:
                 if self._strip_ch_extension(name) != return_name:
-                    return LoadedAsset.empty()
+                    return '', ''
         elif asset_type == 'sequence' and len(name_list) > 0:
             return_type = 'PulseSequence'
             return_name = self._strip_ch_extension(name_list[0])
             for name in name_list:
                 if self._strip_ch_extension(name) != return_name:
-                    return LoadedAsset.empty()
+                    return '', ''
         else:
-            return LoadedAsset.empty()
-        return LoadedAsset(name=return_name, asset_type=return_type)
+            return '', ''
+        return return_name, return_type
 
     @QtCore.Slot(dict)
     def set_pulse_generator_settings(self, settings=None, **kwargs):
@@ -762,7 +681,7 @@ class SequenceGeneratorLogic(LogicBase):
                 self.log.error('Can´t load a waveform, because pulser running. Switch off the pulser and try again.')
                 return -1
 
-            t_est_upload = self.pulser_benchmarks.load.estimate_time(ensemble.sampling_information.number_of_samples)
+            t_est_upload = self._benchmark_load.estimate_time(ensemble.sampling_information.number_of_samples)
             if t_est_upload > self._info_on_estimated_upload_time:
                 now = datetime.datetime.now()
                 self.log.info(
@@ -774,7 +693,7 @@ class SequenceGeneratorLogic(LogicBase):
             # Actually load the waveforms to the generic channels
             start_time = time.perf_counter()
             self.pulsegenerator().load_waveform(ensemble.sampling_information.waveforms)
-            self.pulser_benchmarks.load.add_benchmark(
+            self._benchmark_load.add_benchmark(
                 time.perf_counter() - start_time, ensemble.sampling_information.number_of_samples
             )
         else:
@@ -902,14 +821,12 @@ class SequenceGeneratorLogic(LogicBase):
 
     @property
     def generation_parameters(self):
-        return self._generator_settings.generation_parameters.to_dict()
+        return dict(self._generator_settings.generation_parameters)
 
     @generation_parameters.setter
-    def generation_parameters(self, settings):
-        if not isinstance(settings, (generation_parameters_class(), dict)):
-            raise SettingsTypeError(f'generation_parameters expects GenerationParameters or dict, '
-                                    f'got {type(settings).__name__}')
-        self.set_generation_parameters(settings)
+    def generation_parameters(self, settings_dict):
+        if isinstance(settings_dict, dict):
+            self.set_generation_parameters(settings_dict)
         return
 
     @property
@@ -925,55 +842,49 @@ class SequenceGeneratorLogic(LogicBase):
         return self._saved_pulse_sequences
 
     @QtCore.Slot(dict)
-    def set_generation_parameters(self, settings=None, **kwargs):
+    def set_generation_parameters(self, settings_dict=None, **kwargs):
         """
-        Either accepts a GenerationParameters instance or a settings dictionary as positional
-        argument, or keyword arguments. A dict/kwargs is a partial patch of the current
-        parameters, a GenerationParameters is a full replacement. If both a settings_dict and
-        kwargs are present, the keyword arguments take precedence for conflicting names.
+        Either accept a settings dictionary as positional argument or keyword arguments.
+        If both are present both are being used by updating the settings_dict with kwargs.
+        The keyword arguments take precedence over the items in settings_dict if there are
+        conflicting names.
 
-        Parameters
-        ----------
-        settings : GenerationParameters or dict or None
-        kwargs
+        @param settings_dict:
+        @param kwargs:
+        @return:
         """
         # Check if generation is in progress and do nothing if that is the case
         if self.module_state() != 'locked':
-            current = self._generator_settings.generation_parameters
-            # Warn about unknown keys, since update_from_dict() drops them silently.
-            gen_params_cls = generation_parameters_class()
-            known_keys = {f.name for f in fields(gen_params_cls)}
-            if isinstance(settings, dict):
-                settings = {k: v for k, v in settings.items()
-                            if k in known_keys or self._warn_unknown_generation_parameter(k)}
-            kwargs = {k: v for k, v in kwargs.items()
-                      if k in known_keys or self._warn_unknown_generation_parameter(k)}
-
             try:
-                requested = coerce_settings(settings, kwargs, current, gen_params_cls)
+                settings_dict = as_settings_dict(settings_dict, kwargs)
             except SettingsTypeError as err:
                 self.log.error(f'Unable to apply new sampling settings. {err}')
                 self.sigSamplingSettingsUpdated.emit(self.generation_parameters)
                 return self.generation_parameters
 
-            # Sanity checks. Only channels this call actually changes are checked.
-            # Every *_channel field is checked, not just the four built-in ones.
+            current = self._generator_settings.generation_parameters
+            # Notify if new keys have been added
+            for key in settings_dict:
+                if key not in current:
+                    self.log.warning(
+                        'Setting by name "{0}" not present in generation_parameters.\n'
+                        'Will add it but this could lead to unwanted effects.'
+                        ''.format(key)
+                    )
+            # Sanity checks
             active_channels = self._generator_settings.pulse_generator_settings.activation_config.channels
-            for field_name in (f.name for f in fields(gen_params_cls) if f.name.endswith('_channel')):
-                channel = getattr(requested, field_name)
-                if (isinstance(channel, str) and channel
-                        and channel != getattr(current, field_name)
-                        and channel not in active_channels):
+            for name in ('laser_channel', 'sync_channel', 'gate_channel', 'microwave_channel'):
+                if settings_dict.get(name) and settings_dict[name] not in active_channels:
                     self.log.error(
                         'Unable to set {0} channel "{1}".\nChannel to set is not part '
                         'of the current channel activation config ({2}).'
-                        ''.format(field_name[:-len('_channel')], channel, active_channels)
+                        ''.format(name[:-len('_channel')], settings_dict[name], active_channels)
                     )
-                    requested = replace(requested, **{field_name: getattr(current, field_name)})
+                    del settings_dict[name]
 
-            # update settings
+            # update settings dict
             self._generator_settings = replace(
-                self._generator_settings, generation_parameters=requested
+                self._generator_settings, generation_parameters={**current, **settings_dict}
             )
         else:
             self.log.error(
@@ -982,17 +893,6 @@ class SequenceGeneratorLogic(LogicBase):
 
         self.sigSamplingSettingsUpdated.emit(self.generation_parameters)
         return self.generation_parameters
-
-    def _warn_unknown_generation_parameter(self, key):
-        """Log an ignored generation parameter name. Always returns False so it can be used as the
-        filtering half of a comprehension guard."""
-        self.log.warning(
-            'Setting by name "{0}" not present in generation_parameters. Ignoring it.\n'
-            'Generation parameters are a fixed schema, so a new one has to be declared: on the '
-            'generator class that needs it via generation_parameter_contributors, or in '
-            'generation_parameter_extensions.py if the whole setup shares it.'.format(key)
-        )
-        return False
 
     def save_block(self, block):
         """Saves a PulseBlock instance
@@ -2166,7 +2066,7 @@ class SequenceGeneratorLogic(LogicBase):
                 self.sigSampleEnsembleComplete.emit(None)
                 return -1, list(), dict()
 
-            t_est_upload = self.pulser_benchmarks.write.estimate_time(ensemble_info.number_of_samples)
+            t_est_upload = self._benchmark_write.estimate_time(ensemble_info.number_of_samples)
             if t_est_upload > self._info_on_estimated_upload_time:
                 now = datetime.datetime.now()
                 self.log.info(
@@ -2301,13 +2201,13 @@ class SequenceGeneratorLogic(LogicBase):
             )
             self.log.debug(
                 'Estimated {:.3f} s from current estimated write speed {:.2f} MSa/s from {} benchmarks'.format(
-                    self.pulser_benchmarks.write.estimate_time(ensemble_info.number_of_samples),
-                    self.pulser_benchmarks.write.estimate_speed() / 1e6,
-                    self.pulser_benchmarks.write.n_benchmarks,
+                    self._benchmark_write.estimate_time(ensemble_info.number_of_samples),
+                    self._benchmark_write.estimate_speed() / 1e6,
+                    self._benchmark_write.n_benchmarks,
                 )
             )
 
-            self.pulser_benchmarks.write.add_benchmark(time.time() - start_time, ensemble_info.number_of_samples)
+            self._benchmark_write.add_benchmark(time.time() - start_time, ensemble_info.number_of_samples)
 
             if ensemble_info.number_of_samples == 0:
                 self.log.warning(
@@ -2388,22 +2288,29 @@ class SequenceGeneratorLogic(LogicBase):
             # Take current time
             start_time = time.time()
 
-            # Bookkeeping for this sampling run only - created fresh here and discarded once the
-            # run finishes (successfully or not), it is not persisted.
-            state = SequenceSamplingState()
-            state.start()
+            # Produce a set of created waveforms
+            written_waveforms = set()
+            # Keep track of generated PulseBlockEnsembles and their corresponding ensemble_info dict
+            generated_ensembles = dict()
+
+            # Create a list in the process with each element holding the created waveform names as a
+            # tuple and the corresponding sequence parameters as defined in the PulseSequence object
+            # Example: [(('waveform1', 'waveform2'), seq_param_dict1),
+            #           (('waveform3', 'waveform4'), seq_param_dict2)]
+            sequence_param_dict_list = list()
 
             # if all the Pulse_Block_Ensembles should be in the rotating frame, then each ensemble
             # will be created in general with a different offset_bin. Therefore, in order to keep track
             # of the sampled Pulse_Block_Ensembles one has to introduce a running number as an
             # additional name tag, so keep the sampled files separate.
+            offset_bin = 0  # that will be used for phase preservation
             for step_index, seq_step in enumerate(sequence):
                 if sequence.rotating_frame:
                     # to make something like 001
                     name_tag = seq_step.ensemble + '_' + str(step_index).zfill(3)
                 else:
                     name_tag = seq_step.ensemble
-                    state.offset_bin = 0  # Keep the offset at 0
+                    offset_bin = 0  # Keep the offset at 0
 
                 # Only sample ensembles if they have not already been sampled
                 if (
@@ -2412,8 +2319,8 @@ class SequenceGeneratorLogic(LogicBase):
                     or self.get_ensemble(name_tag).sampling_information.pulse_generator_settings
                     != self.pulse_generator_settings
                 ):
-                    state.offset_bin, waveform_list, ensemble_info = self.sample_pulse_block_ensemble(
-                        ensemble=seq_step.ensemble, offset_bin=state.offset_bin, name_tag=name_tag
+                    offset_bin, waveform_list, ensemble_info = self.sample_pulse_block_ensemble(
+                        ensemble=seq_step.ensemble, offset_bin=offset_bin, name_tag=name_tag
                     )
 
                     if len(waveform_list) == 0:
@@ -2428,7 +2335,12 @@ class SequenceGeneratorLogic(LogicBase):
                         return
 
                     # Add to generated ensembles
-                    state.record_ensemble(name_tag, _dataclass_to_dict(ensemble_info), waveform_list)
+                    ensemble_info = _dataclass_to_dict(ensemble_info)
+                    ensemble_info['waveforms'] = waveform_list
+                    generated_ensembles[name_tag] = ensemble_info
+
+                    # Add created waveform names to the set
+                    written_waveforms.update(waveform_list)
                 else:
                     self.log.debug('Waveform already sampled: {0}'.format(name_tag))
                     existing = self.get_ensemble(name_tag).sampling_information
@@ -2450,26 +2362,30 @@ class SequenceGeneratorLogic(LogicBase):
                             if key not in type(existing)._REJECTED_KEYS
                         }
                     )
-                    state.record_ensemble(name_tag, existing_info, existing.waveforms)
+                    existing_info['waveforms'] = existing.waveforms
+                    generated_ensembles[name_tag] = existing_info
 
-                # Append written sequence step to step_results
-                state.record_step(name_tag, seq_step)
+                    # Add created waveform names to the set
+                    written_waveforms.update(existing.waveforms)
+
+                # Append written sequence step to sequence_param_dict_list
+                sequence_param_dict_list.append((tuple(generated_ensembles[name_tag]['waveforms']), seq_step))
 
             # pass the whole information to the sequence creation method:
-            steps_written = self.pulsegenerator().write_sequence(sequence.name, state.step_results)
-            if steps_written != len(state.step_results):
+            steps_written = self.pulsegenerator().write_sequence(sequence.name, sequence_param_dict_list)
+            if steps_written != len(sequence_param_dict_list):
                 self.log.error(
                     'Writing PulseSequence "{0}" to the device memory failed.\n'
                     'Returned number of sequence steps ({1:d}) does not match desired '
-                    'number of steps ({2:d}).'.format(sequence.name, steps_written, len(state.step_results))
+                    'number of steps ({2:d}).'.format(sequence.name, steps_written, len(sequence_param_dict_list))
                 )
 
             # get important parameters from the sequence and save them to the sequence object
             info_dict = _dataclass_to_dict(self.analyze_sequence(sequence))
-            info_dict['ensemble_info'] = state.generated_ensembles
+            info_dict['ensemble_info'] = generated_ensembles
             info_dict['pulse_generator_settings'] = self.pulse_generator_settings
-            info_dict['waveforms'] = natural_sort(state.written_waveforms)
-            info_dict['step_waveform_list'] = [step[0] for step in state.step_results]
+            info_dict['waveforms'] = natural_sort(written_waveforms)
+            info_dict['step_waveform_list'] = [step[0] for step in sequence_param_dict_list]
             sequence.sampling_information = SamplingInformation.from_dict(info_dict)
             self.save_sequence(sequence)
 
@@ -2482,7 +2398,6 @@ class SequenceGeneratorLogic(LogicBase):
             # unlock module
             self.module_state.unlock()
             self.__sequence_generation_in_progress = False
-            state.finish()
             self.sigAvailableSequencesUpdated.emit(self.sampled_sequences)
             self.sigSampleSequenceComplete.emit(sequence)
             return
@@ -2560,7 +2475,8 @@ class SequenceGeneratorLogic(LogicBase):
                 granularity = constraints.waveform_length.step
                 return np.ceil(n_samples / granularity) * granularity
 
-            self.pulser_benchmarks.reset()
+            self._benchmark_write.reset()
+            self._benchmark_load.reset()
 
             n_samples_min = constraints.waveform_length.min
             n_max_fix = max(10e6, n_samples_min)
@@ -2585,7 +2501,7 @@ class SequenceGeneratorLogic(LogicBase):
             while time.perf_counter() - t_start < t_goal and rescode == 0:
                 speed = self.get_speed_write_load()
                 t_left = t_goal - (time.perf_counter() - t_start)
-                if self.pulser_benchmarks.write.sanity and self.pulser_benchmarks.load.sanity:
+                if self._benchmark_write.sanity and self._benchmark_load.sanity:
                     n_samples = speed * t_left / time_fraction
                     n_samples = round_to_granularity(n_samples)
                 else:  # poor speed estimate so far
@@ -2602,8 +2518,8 @@ class SequenceGeneratorLogic(LogicBase):
                     "Running benchmark. Current speed (write/load/tot): "
                     "{:.3f} / {:.3f} / {:.3f} MSa/s): {} samples for"
                     " estimated {:.5f} s, {:.5f} s left".format(
-                        self.pulser_benchmarks.write.estimate_speed() / 1e6,
-                        self.pulser_benchmarks.load.estimate_speed() / 1e6,
+                        self._benchmark_write.estimate_speed() / 1e6,
+                        self._benchmark_load.estimate_speed() / 1e6,
                         speed / 1e6,
                         n_samples,
                         t_est,
@@ -2717,7 +2633,7 @@ class SequenceGeneratorLogic(LogicBase):
             )
 
         if not ignore_datapoint:
-            self.pulser_benchmarks.write.add_benchmark(
+            self._benchmark_write.add_benchmark(
                 time.perf_counter() - start_time, n_samples, is_persistent=persistent_datapoint
             )
 
@@ -2725,7 +2641,7 @@ class SequenceGeneratorLogic(LogicBase):
 
         loaded_dict = self.pulsegenerator().load_waveform(wfm_list)
         if not ignore_datapoint:
-            self.pulser_benchmarks.load.add_benchmark(
+            self._benchmark_load.add_benchmark(
                 time.perf_counter() - start_time, n_samples, is_persistent=persistent_datapoint
             )
 
@@ -2739,14 +2655,30 @@ class SequenceGeneratorLogic(LogicBase):
         return 0, list(), dict()
 
     def has_valid_pg_benchmark(self):
-        return self.pulser_benchmarks.has_valid_estimate(ignore=self._disable_bench_prompt)
+        is_valid = not np.isnan(self.get_speed_write_load())
+        ignore = self._disable_bench_prompt
+        if ignore:
+            return True
+        return is_valid
 
     def get_speed_write_load(self):
         """
         Get the estimated speed of the pulse generator for writing and loading a waveform.
         :return: speed (Sa/s)
         """
-        return self.pulser_benchmarks.estimate_combined_speed()
+
+        if self._benchmark_write.sanity or self._benchmark_load.sanity:
+            # any single speed may be negative and sane, if independent on time (Sa/upload time slope close to zero)
+            # both at the same time is unlikely
+            speed_combined = 1 / (
+                1 / self._benchmark_write.estimate_speed(check_sanity=False)
+                + 1 / self._benchmark_load.estimate_speed(check_sanity=False)
+            )
+            if speed_combined < 0:
+                return np.nan
+            return speed_combined
+
+        return np.nan
     
     def _migrate_legacy_info_containers(self, loaded_object):
         """Normalizes sampling_information/measurement_information/generation_method_parameters

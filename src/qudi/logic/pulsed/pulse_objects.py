@@ -28,12 +28,10 @@ import warnings
 from functools import partial
 
 
-from dataclasses import field, make_dataclass
 
 from qudi.logic.pulsed.sampling_functions import SamplingFunctions, PulseEnvelope, PulseEnvelopeType
 from qudi.logic.pulsed.pulsed_data.pulsed_measurement_logic_data import MeasurementInformation, GenerationMethodParameters
 from qudi.logic.pulsed.pulsed_data.sequence_generator_logic_data import SamplingInformation
-from qudi.logic.pulsed.pulsed_data.generation_parameter_extensions import BaseGenerationParameters
 from qudi.util.helpers import natural_sort
 from qudi.util.module_finder import get_modules_from_ns, get_modules_from_path, is_subclass
 
@@ -1071,61 +1069,6 @@ class PulseSequence(object):
         return new_seq
 
 
-def _as_generation_parameter_contributor(entry, owner):
-    """Normalise one `generation_parameter_contributors` entry to a BaseGenerationParameters subclass.
-
-    A subclass passes through; a `{name: default}` dict is turned into one, taking each field's type
-    from its default so the inherited type-driven coercion applies unchanged.
-
-    Parameters
-    ----------
-    entry : type or dict
-    owner : type
-        The generator class that declared it, used to name the synthesised class and in errors.
-
-    Returns
-    -------
-    type
-        A BaseGenerationParameters subclass.
-
-    Raises
-    ------
-    TypeError
-        If `entry` is neither, or a dict value's type has no sensible field default.
-    """
-    if isinstance(entry, type):
-        if not issubclass(entry, BaseGenerationParameters):
-            raise TypeError(
-                f'{owner.__name__}.generation_parameter_contributors lists {entry.__name__}, which '
-                f'does not inherit BaseGenerationParameters.'
-            )
-        return entry
-    if not isinstance(entry, dict):
-        raise TypeError(
-            f'{owner.__name__}.generation_parameter_contributors entries must be a '
-            f'BaseGenerationParameters subclass or a dict of defaults, got {type(entry).__name__}.'
-        )
-
-    specs = []
-    for name, default in entry.items():
-        if not isinstance(name, str) or not name.isidentifier():
-            raise TypeError(
-                f'{owner.__name__}.generation_parameter_contributors: "{name}" is not a valid '
-                f'parameter name.'
-            )
-        # Unhashable defaults need a factory, which is the same check dataclass uses.
-        spec = (
-            field(default_factory=lambda value=default: copy.deepcopy(value))
-            if default.__class__.__hash__ is None
-            else field(default=default)
-        )
-        specs.append((name, type(default), spec))
-
-    return make_dataclass(
-        f'{owner.__name__}Parameters', specs, bases=(BaseGenerationParameters,), frozen=True
-    )
-
-
 class PredefinedGeneratorBase:
     """
     Base class for PulseObjectGenerator and predefined generator classes containing the actual
@@ -1136,22 +1079,7 @@ class PredefinedGeneratorBase:
     SequenceGeneratorLogic logger is also accessible via this base class and can be used as in any
     qudi module (e.g. self.log.error(...)).
     Also provides helper methods to simplify sequence/ensemble generation.
-
-    A subclass needing global generation parameters of its own declares them in
-    `generation_parameter_contributors`; they become ordinary GenerationParameters fields when the
-    SequenceGeneratorLogic activates, with a widget on the Predefined Methods tab and a slot in the
-    status file. Either form works::
-
-        generation_parameter_contributors = ({'rf_amplitude': 1e-3, 'rf_channel': 'a_ch2'},)
-
-        generation_parameter_contributors = (MyLabParameters,)  # a BaseGenerationParameters subclass
-
-    The dict form infers each type from its default and is enough for str/int/float/bool values;
-    declare a subclass when a parameter needs an Enum, a PulseEnvelope or custom coercion. Parameters
-    the whole setup shares, rather than one generator, belong in generation_parameter_extensions.py
-    instead.
     """
-    generation_parameter_contributors = ()
 
     def __init__(self, sequencegeneratorlogic):
         # Keep protected reference to the SequenceGeneratorLogic
@@ -1171,8 +1099,8 @@ class PredefinedGeneratorBase:
 
     @property
     def generator_settings(self):
-        """The full SequenceGeneratorSettings object (generation_parameters,
-        pulse_generator_settings, pulser_benchmarks bundled together)."""
+        """The full SequenceGeneratorSettings object (generation_parameters and
+        pulse_generator_settings)."""
         return self.__sequencegeneratorlogic.generator_settings
 
     @property
@@ -1189,7 +1117,7 @@ class PredefinedGeneratorBase:
 
     @property
     def generation_parameters(self):
-        return self.generator_settings.generation_parameters.to_dict()
+        return self.__sequencegeneratorlogic.generation_parameters
 
     @generation_parameters.setter
     def generation_parameters(self, param_dict):
@@ -1218,51 +1146,51 @@ class PredefinedGeneratorBase:
 
     @property
     def laser_channel(self):
-        return self.generator_settings.generation_parameters.laser_channel
+        return self.generation_parameters.get('laser_channel')
 
     @property
     def sync_channel(self):
-        channel = self.generator_settings.generation_parameters.sync_channel
+        channel = self.generation_parameters.get('sync_channel')
         return None if channel == '' else channel
 
     @property
     def gate_channel(self):
-        channel = self.generator_settings.generation_parameters.gate_channel
+        channel = self.generation_parameters.get('gate_channel')
         return None if channel == '' else channel
 
     @property
     def analog_trigger_voltage(self):
-        return self.generator_settings.generation_parameters.analog_trigger_voltage
+        return self.generation_parameters.get('analog_trigger_voltage')
 
     @property
     def laser_delay(self):
-        return self.generator_settings.generation_parameters.laser_delay
+        return self.generation_parameters.get('laser_delay')
 
     @property
     def microwave_channel(self):
-        channel = self.generator_settings.generation_parameters.microwave_channel
+        channel = self.generation_parameters.get('microwave_channel')
         return None if channel == '' else channel
 
     @property
     def microwave_frequency(self):
-        return self.generator_settings.generation_parameters.microwave_frequency
+        return self.generation_parameters.get('microwave_frequency')
 
     @property
     def microwave_amplitude(self):
-        return self.generator_settings.generation_parameters.microwave_amplitude
+        return self.generation_parameters.get('microwave_amplitude')
 
     @property
     def laser_length(self):
-        return self.generator_settings.generation_parameters.laser_length
+        return self.generation_parameters.get('laser_length')
 
     @property
     def wait_time(self):
-        return self.generator_settings.generation_parameters.wait_time
+        return self.generation_parameters.get('wait_time')
     
 
     @property
     def rabi_period(self):
-        return self.generator_settings.generation_parameters.rabi_period
+        return self.generation_parameters.get('rabi_period')
 
     @property
     def sample_rate(self):
@@ -1270,11 +1198,11 @@ class PredefinedGeneratorBase:
 
     @property
     def optimal_control_assets_path(self) -> str:
-        return self.generator_settings.generation_parameters.optimal_control_assets_path
+        return self.generation_parameters.get('optimal_control_assets_path')
 
     @property
     def pulse_envelope(self) -> PulseEnvelope:
-        return self.generator_settings.generation_parameters.pulse_envelope
+        return self.generation_parameters.get("pulse_envelope")
 
     ################################################################################################
     #                                   Helper methods                                          ####
@@ -1927,47 +1855,6 @@ class PulseObjectGenerator(PredefinedGeneratorBase):
 
         # populate parameters dictionary from generate method signatures
         self.__populate_parameter_dict()
-
-    def collect_generation_parameter_contributors(self):
-        """BaseGenerationParameters subclasses declared by the imported generator classes.
-
-        Read off the classes rather than the instances, so a declaration is picked up even if
-        instantiating that generator failed. A class inherits its bases' declaration, so the same
-        contributor is seen repeatedly - de-duplicated here, since the merge rejects duplicate
-        field names.
-
-        Returns
-        -------
-        list of type
-            Contributor classes, in a stable order.
-        """
-        contributors = []
-        seen_entries = {}
-        for cls in self._generator_classes:
-            declared = getattr(cls, 'generation_parameter_contributors', ())
-            if isinstance(declared, (dict, type)):
-                # A single contributor rather than a tuple of them - a natural enough mistake that
-                # accepting it beats a confusing failure further down.
-                declared = (declared,)
-            for entry in declared:
-                # Keyed on the declaration itself, not on the class converted from it: sibling
-                # generators sharing a base inherit the same dict object, and converting it once per
-                # subclass would produce several classes declaring identical field names, which the
-                # merge then rejects as duplicates.
-                if id(entry) in seen_entries:
-                    continue
-                try:
-                    contributor = _as_generation_parameter_contributor(entry, cls)
-                except TypeError:
-                    self.log.exception(
-                        f'Ignoring an entry in {cls.__name__}.generation_parameter_contributors:'
-                    )
-                    seen_entries[id(entry)] = None
-                    continue
-                seen_entries[id(entry)] = contributor
-                if contributor not in contributors:
-                    contributors.append(contributor)
-        return contributors
 
     @property
     def predefined_generate_methods(self):

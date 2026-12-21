@@ -20,10 +20,8 @@ You should have received a copy of the GNU Lesser General Public License along w
 If not, see <https://www.gnu.org/licenses/>.
 """
 from dataclasses import dataclass, field
-from logging import getLogger
-from typing import TYPE_CHECKING, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Dict, Optional, Union
 
-from qudi.util.datafitting import FitContainer
 from qudi.logic.pulsed.pulsed_data.pulsed_measurement_logic_data import (
     PulsedMeasurementSettings,
     PulsedMeasurementData,
@@ -32,9 +30,7 @@ from qudi.logic.pulsed.pulsed_data.sequence_generator_logic_data import Sequence
 
 if TYPE_CHECKING:
     # Type hints only: pulse_objects.py imports from this package.
-    from qudi.logic.pulsed.pulse_objects import PulseBlock, PulseBlockElement, PulseBlockEnsemble, PulseSequence
-
-_logger = getLogger(__name__)
+    from qudi.logic.pulsed.pulse_objects import PulseBlock, PulseBlockEnsemble, PulseSequence
 
 
 @dataclass(frozen=True)
@@ -72,24 +68,12 @@ class Settings:
                 container.pop(field_key, None)
         return data
 
-    @classmethod
-    def from_dict(cls, data):
-        generator_data = data.get('generator_settings')
-        return cls(
-            measurement_settings=PulsedMeasurementSettings.from_dict(data['measurement_settings']),
-            generator_settings=(
-                SequenceGeneratorSettings.from_dict(generator_data) if generator_data is not None else None
-            ),
-        )
-
 
 @dataclass
 class FitResults:
     """Fit results of the signal data (primary) and the alternative data (alternative).
 
-    The fit results are lmfit ModelResult objects. to_dict() exports them as plain dicts, which
-    from_dict() cannot turn back into ModelResults, so they are lost on a round trip. Also supports
-    tuple-style unpacking and indexing.
+    The fit results are lmfit ModelResult objects. Also supports tuple-style unpacking and indexing.
     """
 
     primary: Optional[object] = None  # lmfit.model.ModelResult
@@ -107,19 +91,6 @@ class FitResults:
 
     def __getitem__(self, index):
         return self.as_tuple[index]
-
-    def to_dict(self):
-        return {
-            'primary': FitContainer.dict_result(self.primary) if self.primary is not None else None,
-            'alternative': (
-                FitContainer.dict_result(self.alternative) if self.alternative is not None else None
-            ),
-        }
-
-    @classmethod
-    def from_dict(cls, data):
-        # Fit results can't be restored, see class docstring.
-        return cls()
 
 
 @dataclass
@@ -146,11 +117,6 @@ class PulseObjects:
     def loaded_ensemble(self) -> Optional['PulseBlockEnsemble']:
         """`loaded_asset` if it is a PulseBlockEnsemble, else None."""
         return self.loaded_asset if getattr(self.loaded_asset, 'is_sequence', None) is False else None
-
-    @property
-    def elements(self) -> List['PulseBlockElement']:
-        """All PulseBlockElements of all blocks as a flat list."""
-        return [element for block in self.blocks.values() for element in block.element_list]
 
     def to_dict(self):
         """Return a dict with the keys 'sequence', 'ensembles' and 'blocks'.
@@ -208,62 +174,6 @@ class PulseObjects:
                 ensemble_dict.pop('generation_method_parameters', None)
         return data
 
-    @classmethod
-    def from_dict(cls, data):
-        # Local import to avoid a circular import.
-        from qudi.logic.pulsed.pulse_objects import PulseBlock, PulseBlockEnsemble, PulseSequence
-
-        blocks = {
-            name: PulseBlock.block_from_dict(block_dict)
-            for name, block_dict in (data.get('blocks') or {}).items()
-        }
-        ensembles = {
-            name: PulseBlockEnsemble.ensemble_from_dict(ensemble_dict)
-            for name, ensemble_dict in (data.get('ensembles') or {}).items()
-        }
-        # Supported layouts:
-        #   1. current: 'sequence', with a loaded ensemble stored in 'ensembles'
-        #   2. older: 'loaded_sequence' / 'loaded_ensemble'
-        #   3. oldest: 'sequence' with a 'type' tag
-        sequence_dict = data.get('sequence') or None
-        ensemble_dict = None
-        take_loaded_ensemble_from_ensembles = False
-        if sequence_dict is not None and 'type' in sequence_dict:
-            if sequence_dict.get('type') == 'PulseBlockEnsemble':
-                sequence_dict, ensemble_dict = None, sequence_dict
-            elif sequence_dict.get('type') != 'PulseSequence':
-                sequence_dict = None
-        elif sequence_dict is None:
-            sequence_dict = data.get('loaded_sequence')
-            ensemble_dict = data.get('loaded_ensemble')
-            take_loaded_ensemble_from_ensembles = (
-                sequence_dict is None and ensemble_dict is None and bool(ensembles)
-            )
-
-        loaded_asset = None
-        if sequence_dict is not None:
-            loaded_asset = PulseSequence.sequence_from_dict(sequence_dict)
-        elif ensemble_dict is not None:
-            loaded_asset = PulseBlockEnsemble.ensemble_from_dict(ensemble_dict)
-        elif take_loaded_ensemble_from_ensembles:
-            # A loaded ensemble is the only entry in 'ensembles'.
-            if len(ensembles) == 1:
-                _, loaded_asset = ensembles.popitem()
-            else:
-                _logger.warning(
-                    'Cannot tell which of the %d ensembles was the loaded asset: no "sequence" '
-                    'entry and more than one candidate. Leaving loaded_asset unset.',
-                    len(ensembles),
-                )
-        return cls(loaded_asset=loaded_asset, ensembles=ensembles, blocks=blocks)
-
-    def __setstate__(self, state):
-        """Support unpickling old files that used `sequence` instead of `loaded_asset`."""
-        if 'sequence' in state and 'loaded_asset' not in state:
-            state = dict(state)
-            state['loaded_asset'] = state.pop('sequence')
-        self.__dict__.update(state)
-
 
 @dataclass
 class PulsedMetadata:
@@ -274,44 +184,10 @@ class PulsedMetadata:
     objects: PulseObjects = field(default_factory=PulseObjects)
     fit_results: FitResults = field(default_factory=FitResults)
 
-    def to_dict(self):
-        return {
-            'settings': self.settings.to_dict(),
-            'objects': self.objects.to_dict(),
-            'fit_results': self.fit_results.to_dict(),
-        }
-
-    @classmethod
-    def from_dict(cls, data):
-        objects_dict = data.get('objects')
-        return cls(
-            settings=Settings.from_dict(data['settings']),
-            objects=PulseObjects.from_dict(objects_dict) if objects_dict is not None else PulseObjects(),
-            fit_results=FitResults.from_dict(data.get('fit_results')),
-        )
-
 
 @dataclass
 class PulsedMeasurement:
-    """Snapshot of a pulsed measurement: its data and metadata.
-
-    `data` and the pulse objects hold copies, so the snapshot doesn't change while the measurement
-    keeps running.
-    """
+    """A pulsed measurement: its data and metadata."""
 
     metadata: PulsedMetadata
     data: Optional[PulsedMeasurementData] = None
-
-    def to_dict(self):
-        return {
-            'metadata': self.metadata.to_dict(),
-            'data': self.data.to_dict() if self.data is not None else None,
-        }
-
-    @classmethod
-    def from_dict(cls, data):
-        data_dict = data.get('data')
-        return cls(
-            metadata=PulsedMetadata.from_dict(data['metadata']),
-            data=PulsedMeasurementData.from_dict(data_dict) if data_dict is not None else None,
-        )
