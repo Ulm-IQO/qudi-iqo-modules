@@ -482,8 +482,6 @@ class PulsedMasterLogic(LogicBase):
         settings : dict or None
         kwargs
         """
-        # No dataclass counterpart: AnalysisParameters is a dict subclass because the parameter
-        # names are discovered at runtime from whichever analysis method is selected.
         self._relay_settings(self.sigAnalysisSettingsChanged, settings, kwargs,
                              'analysis settings')
         return

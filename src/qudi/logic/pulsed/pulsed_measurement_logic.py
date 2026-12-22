@@ -243,8 +243,6 @@ class PulsedMeasurementLogic(LogicBase):
 
     # notification signals for master module (i.e. GUI)
     sigMeasurementDataUpdated = QtCore.Signal()
-    # Emits a message when an analysis tick fails and '' once a tick succeeds again.
-    sigAnalysisProblem = QtCore.Signal(str)
     sigTimerUpdated = QtCore.Signal(float, int, float)
     sigFitUpdated = QtCore.Signal(str, object, bool)
     sigMeasurementStatusUpdated = QtCore.Signal(bool, bool)
@@ -265,8 +263,8 @@ class PulsedMeasurementLogic(LogicBase):
         # timer for measurement
         self.__analysis_timer = None
         self.__start_time = 0
-        # last message reported via sigAnalysisProblem - lets _report_analysis_problem() dedup
-        # repeated identical failures instead of logging/emitting on every single tick.
+        # last analysis problem logged - lets _report_analysis_problem() skip repeated identical
+        # failures instead of logging on every single tick.
         self.__last_analysis_problem = None
 
         # threading
@@ -1480,16 +1478,13 @@ class PulsedMeasurementLogic(LogicBase):
         return
 
     def _report_analysis_problem(self, message, level='error'):
-        """Report a problem hit during a pulsed-analysis tick."""
+        """Log a problem hit during a pulsed-analysis tick, once until it changes or clears."""
         if message != self.__last_analysis_problem:
             getattr(self.log, level)(message)
-            self.sigAnalysisProblem.emit(message)
         self.__last_analysis_problem = message
 
     def _clear_analysis_problem(self):
-        """Signal that analysis has recovered, if it was previously reported as broken."""
-        if self.__last_analysis_problem is not None:
-            self.sigAnalysisProblem.emit('')
+        """Analysis has recovered: log the next problem again, even if it is the same one."""
         self.__last_analysis_problem = None
 
     @QtCore.Slot()
@@ -1812,15 +1807,20 @@ class PulsedMeasurementLogic(LogicBase):
     def _get_signal_column_headers(self):
         """ Helper method to retrieve formatted column header strings for pulsed measurement data.
 
+        One header per saved column: the controlled variable, the signal (and alternating
+        signal), then the error of each signal.
+
         Returns
         -------
         list
             List of column header strings.
         """
         labels, units = self._settings.readout_settings.labels, self._settings.readout_settings.units
-        column_headers = [f'{labels[0]} ({units[0]})', f'{labels[1]} ({units[1]})']
-        column_headers.append(f'{labels[1]} ({units[1]})')
-        return column_headers
+        x_header = f'{labels[0]} ({units[0]})'
+        signal_names = [labels[1], f'{labels[1]} alternating'][:len(self.measurement_data.signal_data) - 1]
+        signal_headers = [f'{name} ({units[1]})' for name in signal_names]
+        error_headers = [f'{name} error ({units[1]})' for name in signal_names]
+        return [x_header] + signal_headers + error_headers
 
     def save_measurement_data(self, tag=None, notes=None, file_path=None, storage_cls=None,
                               with_error=True, save_laser_pulses=True, save_pulsed_measurement=True,
@@ -1961,20 +1961,30 @@ class PulsedMeasurementLogic(LogicBase):
                      color=colors[2], marker='None', linewidth=1.5,
                      label=label)
 
+            # add then the fit result to the plot:
+
             # Parameters for the text plot:
+            # The position of the text annotation is controlled with the
+            # relative offset in x direction and the relative length factor
+            # rel_len_fac of the longest entry in one column
             rel_offset = 0.02
             rel_len_fac = 0.011
             entries_per_col = 24
 
             result_str = fit_res.result_str
+
+            # do reverse processing to get each entry in a list
             entry_list = result_str.split('\n')
+            # slice the entry_list in entries_per_col
             chunks = [entry_list[x:x + entries_per_col] for x in range(0, len(entry_list), entries_per_col)]
 
             is_first_column = True  # first entry should contain header or \n
 
             for column in chunks:
+
                 max_length = max(column, key=len)  # get the longest entry
                 column_text = ''
+
                 for entry in column:
                     column_text += entry + '\n'
 
@@ -1992,11 +2002,16 @@ class PulsedMeasurementLogic(LogicBase):
                          transform=axis.transAxes,
                          fontsize=12)
 
+                # the rel_offset in position of the text is a linear function
+                # which depends on the longest entry in the column
                 rel_offset += rel_len_fac * len(max_length)
+
                 is_first_column = False
 
         def _is_fit_available(use_alternative_data=False):
+
             fit = self._fit_result if not use_alternative_data else self._fit_result_alt
+
             if not fit:
                 return False
             else:
@@ -2007,10 +2022,14 @@ class PulsedMeasurementLogic(LogicBase):
                 self.log.warning("Latex character '$' in string; expect wrong text rendering."
                                  " Please use rich text html instead.")
             else:
+                # transform to math expression, use non-italic font
                 text_str = r"$\mathrm{" + text_str + "}$"
 
+            # handle subscript
             text_str = text_str.replace("<sub>","_{").replace("</sub>","}")
-            text_str = text_str.replace(" ", r"\ ")
+            # handle white space
+            text_str = text_str.replace(" ", "\ ")
+
             return text_str
 
         # Prepare the figure to save as a "data thumbnail"
@@ -2019,11 +2038,7 @@ class PulsedMeasurementLogic(LogicBase):
         # extract the possible colors from the colorscheme:
         prop_cycle = QudiMatplotlibStyle.style['axes.prop_cycle']
         colors = {i: color_setting['color'] for i, color_setting in enumerate(prop_cycle)}
-
-        # ------------------------------------------------------------------------
-        # OPTIMIZATION: Grab local references to avoid making RAM-heavy copies
-        # and to cleanly access our new dataclasses.
-        # ------------------------------------------------------------------------
+        
         data = self.measurement_data
         settings = self._settings.readout_settings
         alt_type = self.alternative_data_type

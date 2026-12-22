@@ -1304,8 +1304,8 @@ class PulsedMeasurementGui(GuiBase):
                 # Without this branch `widget` would still be bound to the previous iteration's
                 # widget, which then gets silently re-registered under this parameter's name.
                 # Reachable for any generation parameter whose type is outside the set above -
-                # note the checks are `type(x) is`, not isinstance, so an int/float subclass
-                # (numpy scalar, IntEnum) lands here too.
+                # note the str/int/float checks are `type(x) is`, not isinstance, so e.g. a numpy
+                # scalar lands here too (an IntEnum is caught by the Enum branch above).
                 self.log.error('The generation parameter "{0}" has an invalid type ({1}).\n'
                                'Only str, int, float, bool, Enum and PulseEnvelope can be shown '
                                'in the global parameters editor - skipping it.'
