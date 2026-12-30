@@ -29,7 +29,8 @@ from qudi.gui.time_series.main_window import TraceSettingsDockWidget
 @pytest.mark.parametrize('field', [
     'trace_length_spinbox', 'data_rate_spinbox', 'oversampling_spinbox', 'moving_average_spinbox'
 ])
-def test_trace_settings_window_deactivation(qt_app, field):
+@pytest.mark.parametrize('edited', [False, True])
+def test_trace_settings_window_deactivation(qt_app, field, edited):
     dock = TraceSettingsDockWidget()
     spinbox = getattr(dock, field)
     finished = QtTest.QSignalSpy(spinbox.editingFinished)
@@ -38,12 +39,15 @@ def test_trace_settings_window_deactivation(qt_app, field):
         event = QtGui.QFocusEvent(QtCore.QEvent.Type.FocusOut, reason)
         qt_app.sendEvent(spinbox, event)
 
+    if edited:
+        spinbox.selectAll()
+        QtTest.QTest.keyClicks(spinbox, '7')
+    expected = 7 if edited else spinbox.value()
     lose_focus(QtCore.Qt.FocusReason.ActiveWindowFocusReason)
     assert finished.count() == 0
 
     assert spinbox.isEnabled()
-    value = spinbox.value()
-    spinbox.stepUp()
-    assert spinbox.value() > value
+    assert spinbox.value() == expected
     lose_focus(QtCore.Qt.FocusReason.TabFocusReason)
     assert finished.count() == 1
+    assert spinbox.value() == expected
