@@ -30,19 +30,37 @@ from qudi.util.widgets.scientific_spinbox import ScienDSpinBox
 from qudi.util.paths import get_artwork_dir
 
 
+class _TraceFocusMixin:
+    def focusOutEvent(self, event):
+        # Let Qt finish processing focus loss without restarting the trace on window switches.
+        if event.reason() == QtCore.Qt.FocusReason.ActiveWindowFocusReason:
+            with QtCore.QSignalBlocker(self):
+                super().focusOutEvent(event)
+        else:
+            super().focusOutEvent(event)
+
+
+class _TraceDoubleSpinBox(_TraceFocusMixin, ScienDSpinBox):
+    pass
+
+
+class _TraceSpinBox(_TraceFocusMixin, QtWidgets.QSpinBox):
+    pass
+
+
 class TraceSettingsDockWidget(QtWidgets.QDockWidget):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, objectName="Trace settings", **kwargs)
         self.setWindowTitle('Trace settings')
 
         # Create content widgets
-        self.trace_length_spinbox = ScienDSpinBox()
+        self.trace_length_spinbox = _TraceDoubleSpinBox()
         self.trace_length_spinbox.setToolTip('Length of the time window showing the data trace.')
         self.trace_length_spinbox.setSuffix('s')
         self.trace_length_spinbox.setRange(0, float('inf'))
         self.trace_length_spinbox.setValue('6.0')
         self.trace_length_spinbox.setMinimumWidth(75)
-        self.data_rate_spinbox = ScienDSpinBox()
+        self.data_rate_spinbox = _TraceDoubleSpinBox()
         self.data_rate_spinbox.setToolTip(
             'Rate at which data points occur within the data trace.\n'
             'The physical sampling rate is this value times the oversampling factor.'
@@ -51,7 +69,7 @@ class TraceSettingsDockWidget(QtWidgets.QDockWidget):
         self.data_rate_spinbox.setRange(0, float('inf'))
         self.data_rate_spinbox.setValue('50.0')
         self.data_rate_spinbox.setMinimumWidth(75)
-        self.oversampling_spinbox = QtWidgets.QSpinBox()
+        self.oversampling_spinbox = _TraceSpinBox()
         self.oversampling_spinbox.setToolTip(
             'If bigger than 1, this number of samples is acquired for each period of data rate.\n'
             'The average over these samples is giving the value of the data point.\n'
@@ -60,7 +78,7 @@ class TraceSettingsDockWidget(QtWidgets.QDockWidget):
         self.oversampling_spinbox.setRange(1, 10000)
         self.oversampling_spinbox.setValue(1)
         self.oversampling_spinbox.setMinimumWidth(50)
-        self.moving_average_spinbox = QtWidgets.QSpinBox()
+        self.moving_average_spinbox = _TraceSpinBox()
         self.moving_average_spinbox.setToolTip(
             'The window size in samples of the moving average for each data trace.\n'
             'Must be an odd number to ensure perfect trace data alignment.'
