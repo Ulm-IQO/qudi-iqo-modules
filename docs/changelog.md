@@ -8,6 +8,7 @@
 - Improved representation of `PulseEnvelopeType` to properly store it in measurement data
 
 ### Bugfixes
+- Prevent the Time Series Reader from restarting the trace when switching windows (#106)
 - Fix `installtion.py` for arbitrary Python versions
 - Fixed tests for `rpyc>6`
 - Fixed `sequence_generator_logic` configuration in `default.cfg`
